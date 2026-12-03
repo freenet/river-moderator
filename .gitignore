@@ -1,0 +1,11 @@
+/target/
+*.redb
+*.redb.*
+.env
+credentials/
+.eval-spend-ledger
+.eval-results-*.jsonl
+.eval-*.jsonl
+triage_labelled_set.json
+triage_results.json
+triage_ground_truth.json

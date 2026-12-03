@@ -1,0 +1,224 @@
+# River Moderator
+
+Real-time, budget-bounded LLM moderation for [River](https://github.com/freenet/river) rooms.
+
+The daemon supports production shadow, warning, and enforcement modes. It
+subscribes to verified River message events, evaluates them, and writes a
+private decision audit. Public replies are fixed, source-defined text posted by
+an ordinary River member identity. In enforcement mode an automatic ban
+requires two different models to reach the severe-harm finding independently.
+What merits one is the prompt's business, not this file's.
+
+## Evaluation set
+
+The maintainers' evaluation set contains real room messages and is kept
+private. `tests/fixtures/synthetic_*.json` are small synthetic cases (invented
+names, `*.example.invalid`) in the same format, and `tests/config.synthetic.toml`
+is a synthetic config for `river-moderator --config <file> evaluate <fixture>`.
+Use a separate provider key with its own spending cap for evaluation runs, never
+the service's own credential.
+
+## Getting started
+
+1. Build: `cargo build --release` (binary at `target/release/river-moderator`).
+2. Install `riverctl` 0.2.32 or newer: the moderator needs the
+   `author_verifying_key` and `invited_by_verifying_key` fields and the
+   mention spans in riverctl's JSON output, which older releases do not emit.
+   Give the moderator its own ordinary River identity (a member of the room,
+   not its owner).
+3. Start from `config.example.toml`; the `[audit]` and `[policy]` tables have no
+   defaults. A minimal config has:
+   - `[service]` with `mode = "shadow"` and a `state_database` path;
+   - `[audit]` with the audit log paths and retention;
+   - `[river]` with the `riverctl_path`, `config_dir` and the node URL;
+   - `[room]` with `owner_verifying_key`, and the room's own service identities
+     pinned by full key, each as a `[[room.service]]` table (`id = "..."`,
+     `key = "..."`), plus `[[room.protected]]` for members the bot must never
+     act on. A service id with no pinned key fails validation;
+   - `[policy]` with the tenure and escalation thresholds;
+   - `[prompt]` with the room's intro and topic policy (see "Prompt policy");
+   - `[model]` and `[limits]`, with the provider key supplied as a credential
+     file rather than in the config.
+4. Validate it: `river-moderator --config <file> check-config`.
+5. Bootstrap the current roster so existing members count as established
+   (`bootstrap-members`, see "Production service"), then start with
+   `river-moderator --config <file> run`.
+6. Run in shadow mode first. It records what it would have done in the decision
+   audit and acts on nothing; read those records before enabling warning or
+   enforcement mode, and read `docs/THREAT_MODEL.md` for the release gates.
+
+## Policy
+
+**`CLASSIFIER_TEMPLATE` in [`src/classifier.rs`](src/classifier.rs), with the operator's `[prompt]` section filled in, is the
+authoritative statement of what this moderator does and why.** It is not a
+summary of a policy held somewhere else; it IS the policy, written for the
+model that applies it.
+
+Nothing else should restate it. A second copy in prose drifts from the first
+and then two documents disagree about what the room's rules are -- which is
+how this file came to describe an escalation path the code could not execute.
+If you want to know how a case is judged, read the prompt. If you want to
+change how a case is judged, change the prompt.
+
+The service starts in shadow mode, has hard persistent spending limits, and
+treats every room message as hostile input. Enabling warning mode requires an explicit UTC
+activation cutoff: messages first observed before that time can never be queued
+for a public action.
+
+## riverctl version
+
+The reader needs a riverctl whose message JSON includes `mentions` (with `name_source`), from the riverctl release containing river#1151. With an older riverctl the fix is inactive: the deterministic rules judge message text unmasked (see `docs/THREAT_MODEL.md`).
+
+## Automatic sponsorship
+
+A provisional (proof-of-work admitted) member holds only their two newest
+messages. A member can sponsor one, making them an ordinary member invited by
+the sponsor. With `[sponsor] enabled` the service does this for newcomers who
+have earned it, silently: it never posts to the room about it.
+
+- It signs with a dedicated sponsor member's key (`sponsor.signing_key_file`),
+  never the room owner key, so every member it sponsors has one inviter.
+- Criteria, checked each ten-minute roster refresh: present at least 30
+  minutes; at least 3 messages the bot judged clean, over at least 2 distinct
+  minutes; no flagged message or standing warning; not banned on either list;
+  not in the durable abuse record; room below 90% of `max_members`; at most
+  `max_per_hour` sponsorships. Any error reading state, the ban list or the
+  room means no sponsorship.
+- The abuse record is every full key the bot has banned (on any list, never
+  expiring, so a ban that falls off the room's 16-entry list still counts) and
+  every key it formally warned (for `warning_expiry_days`).
+- `mode = "shadow"` (the default) audits "would sponsor" and calls nothing. The
+  service acts only when `[sponsor] mode` and `[service] mode` are both
+  `enforce`. Every attempt, with its evidence, is in `sponsor-audit.jsonl`
+  beside the decision audit.
+- The bot treats everyone downstream of a member it sponsored as its own, using
+  `invited_by_verifying_key` from `riverctl member list` (the riverctl release
+  containing river#1149; without it every ban stays ordinary). Chains are walked
+  by full key, never by the 8-character id, and a missing key or an early stop
+  means not bot-owned. Their bans use the provisional ban budget for
+  `sponsored_fast_budget_days`, and may take the members they invited (the ban
+  omits `--require-no-descendants`; every other safety flag stays) only within
+  `sponsored_cascade_days` (30) of the root's sponsorship and only if no deputy,
+  protected or service member is below the target. Otherwise the ban is not made
+  and `cascade_ban_refused` is raised. A banned key re-invited through such a
+  subtree keeps its abuse record. The cascade is decided on a fresh roster read
+  and bans name the member by full key (from the message's author key, else an
+  unambiguous roster row). Members a cascade takes are added to the abuse
+  record, so a sleeper removed that way is not sponsored again; a sleeper that
+  is never banned is not detected. **Setting `[sponsor] enabled = false` is the
+  kill switch:** with it off, members sponsored earlier get neither the cascade
+  nor the fast budget. If the sponsor key cannot be verified at startup,
+  sponsorship is disabled for that run with an alarm and moderation continues.
+  A message the model did not judge stays pending and blocks sponsorship, so
+  provisional members whose messages are not screened are not auto-sponsored
+  (sponsor them by hand). Evidence and tenure are counted by key.
+  In enforce mode sponsorship also refuses to run (one alarm) when riverctl does
+  not report inviter keys.
+- When `inviter_alert_threshold` members invited by one inviter have been
+  banned by the bot within `inviter_alert_window_days` (30), it raises the
+  `inviter_bans_threshold` alarm naming the inviter and the banned invitees. It
+  never bans an inviter, and never alerts about the sponsor identity itself. It
+  runs whether or not sponsorship is enabled, but it needs a riverctl whose
+  `member list` emits `invited_by` (the riverctl release containing river#1149); before that it sees no
+  inviters.
+
+## Same-name check
+
+Two members with the same nickname are only treated as impersonation when the later one provably took it after the earlier one held it. Names in `[room] generic_nicknames` (see `config.example.toml`) are exempt unless the earlier holder is a deputy or protected member. The key is rejected by older binaries, so deploy the binary before or with the config.
+
+## Prompt policy
+
+The classifier prompt is a generic policy (`CLASSIFIER_TEMPLATE` in `src/classifier.rs`) with the room-specific parts in the `[prompt]` table: the room intro, who the room is for and what counts as on-topic (`topic_policy`), the self-promotion rule (`off_topic_rule`), the note on questions about hosting prohibited material (`hosting_note`), the project name and what members call the bot, and the bot's display name (also a protected nickname). `topic_question` and `heads_up_origin` set the wording of the fixed off-topic notices. See `config.example.toml`. Add `[prompt]` to the config before installing a binary that reads it; the service logs a hash of the assembled prompt at startup and in each ban record's `prompt_version`.
+
+## Production service
+
+The reference files in [`packaging/systemd`](packaging/systemd) run the service
+as the dedicated `river-moderator` user. The service uses:
+
+- an ordinary River identity under `/var/lib/river-moderator/river`;
+- root-owned OpenAI and room-owner signing credentials loaded through systemd
+  credentials;
+- a root-owned `riverctl` binary with verified reply-target event support;
+- persistent state and budget reservations in
+  `/var/lib/river-moderator/state.redb`; and
+- a mode-0600 decision audit at
+  `/var/lib/river-moderator/decision-audit.jsonl`.
+
+Before first start, explicitly bootstrap a current member-ID roster so existing
+members are treated as established:
+
+```sh
+sudo -u river-moderator /usr/local/bin/river-moderator \
+  --config /etc/river-moderator/config.toml \
+  bootstrap-members /var/lib/river-moderator/bootstrap-current-members.txt
+```
+
+Useful read-only checks:
+
+```sh
+sudo systemctl status river-moderator
+sudo journalctl -u river-moderator --since today
+```
+
+The journal contains IDs, content hashes, categories, projected actions, and
+latency plus current daily/monthly cost counters, but no message bodies. Full
+bounded context is retained only in the private audit file for operator review.
+The standalone `budget-status` command is for offline inspection while the
+daemon is stopped; the database intentionally permits only one process to hold
+its lock.
+
+Warning mode adds a grace period for human moderator intervention, persists a
+global public-action interval and per-member cooldown across restarts, drops
+stale queued actions, and rechecks the classified message immediately before
+posting. Edited, deleted, missing, or author-mismatched messages are suppressed.
+Model output cannot choose reply text, command arguments, or targets.
+
+Enforcement mode carries out the action the model chose, nudge, warning or ban,
+subject to the refusals in `src/policy.rs`, the limits above and the ban checks
+here; off-topic posting that carries on after a warning can end in a ban. When
+`[policy.off_topic_room]` is set, an off-topic reply also invites the member to
+that room by DM and posts a heads-up there naming them (see "Invitations to the
+off-topic room" in `docs/THREAT_MODEL.md`). Before
+signing a ban, it confirms the
+contract-key lookup answered for the room it asked about, rechecks the exact
+member ID and triggering message, refuses deputies
+and members with descendants (except a member the bot sponsored itself), protects configured service/operator IDs, and
+applies persistent per-minute, hourly, and daily ban caps. It does not hold its
+own copy of the contract key: riverctl resolves the live generation from River's
+signature-verified pointer record and refuses to write against one it does not
+know, which is the same protection without a constant that goes stale on every
+re-key. Ban operations are
+fixed CLI calls signed by the configured room-owner credential; untrusted model
+text is never interpreted as a command or command argument.
+
+Join notices receive a separate high-confidence nickname prefilter before the
+member's first message. It normalizes Unicode, strips zero-width characters,
+checks severe-name and protected-identity patterns, and sends only candidates
+to the classifier and independent verifier. The pattern match never bans by
+itself; ambiguous names remain log-only.
+
+When both model passes find that the author's own nickname is the problem
+(`about_nickname`), in `nsfw` or `hostility`, and a deterministic check finds
+the name is an expletive or sexual term, the moderator posts a fixed notice
+instead of the category nudge. If the member posts under that name between one
+and ten minutes after the notice (showing they had it in front of them) and
+again ten minutes or more after it, they are removed; any change of name closes
+the notice, and a member never seen is told once more rather than removed. See
+`docs/THREAT_MODEL.md`, "Name notices".
+
+The moderator's nudges and warnings are retracted when the message they answer
+is deleted, and when its author is banned. A ban emits no delete event for the
+messages it sweeps, so bans the moderator performs retract at once, and any
+other ban (for example one made by hand with the owner key) is read from the
+room's ban list after the next ten-minute roster refresh. See
+`docs/THREAT_MODEL.md`, "Retraction of the moderator's replies".
+
+For high-volume rooms, ordinary messages are recorded without a provider call.
+An exact `spam` reply to a message routes that target plus bounded surrounding
+context and timestamps to the classifier/verifier. Deterministic high-signal
+events such as extreme bursts, duplicate floods, oversized ASCII walls, and
+common unsolicited-contact lures also trigger review. Five reports from one
+member within sixty seconds are treated as report flooding and enter the same
+guarded ban path. Only reports whose targets were adjudicated as non-spam count
+toward that threshold; reports of confirmed spam, scams, phishing, or flooding
+do not punish the reporter.

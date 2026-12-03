@@ -1,0 +1,247 @@
+[service]
+# Enforcement is release-gated. Begin with shadow mode.
+mode = "shadow"
+state_database = "/var/lib/river-moderator/state.redb"
+# Required in warn mode. Only messages first observed at or after this cutoff
+# may produce a public action; shadow history is never replayed.
+# activation_at = "2026-01-01T00:00:00Z"
+
+[audit]
+# Contains bounded message text and is created mode 0600. Journald receives only
+# member IDs, hashes, categories, and outcomes.
+path = "/var/lib/river-moderator/ban-audit.jsonl"
+decision_path = "/var/lib/river-moderator/decision-audit.jsonl"
+retention_days = 30
+max_context_messages = 20
+max_message_bytes = 4096
+
+[river]
+# Installed root-owned binary used by the localhost-only River reader.
+riverctl_path = "/usr/local/bin/riverctl"
+config_dir = "/var/lib/river-moderator/river"
+node_url = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
+ban_signing_key_file = "/run/credentials/river-moderator.service/room_owner_signing_key"
+allow_remote_node = false
+max_event_bytes = 65536
+
+[room]
+owner_verifying_key = "REPLACE_WITH_ROOM_OWNER_VERIFYING_KEY"
+topic = "Freenet, River, decentralized systems, and closely related project work"
+protected_member_ids = []
+# Protected and service identities are pinned by full verifying key with
+# [[room.protected]] and [[room.service]] tables (id = "...", key = "..."), kept
+# below the plain keys of this section. Grants of standing (skipping the service
+# identities, the moderator flag shown to the model) need the pinned key; a
+# service id with no pinned key fails validation.
+protected_nicknames = ["Room Owner", "Invite Bot", "Room Moderator (bot)", "Moderator"]
+# Default or placeholder names that unrelated members legitimately share. Two
+# members wearing one of these are not impersonating each other. Case and
+# look-alike variants match. A name here that is also in protected_nicknames, or
+# worn by a protected or deputy member, stays protected. "Anonymous", River's
+# assigned two-word handles and "User-xxxxxx" are exempt in the code regardless
+# of this list; an empty list only removes the names listed here. An older
+# binary rejects this key, so install the binary before (or with) the config,
+# and revert both together.
+generic_nicknames = ["Anon", "Guest", "User"]
+service_member_ids = []
+# Set true when the room admits members by proof of work. In enforce mode the
+# service logs an error if riverctl cannot list and ban provisional members
+# (older than 0.2.29 and without the support). It only warns; bans continue.
+# public_admission = false
+
+[model]
+provider = "open_ai"
+classifier_name = "gpt-5.6-luna"
+verifier_name = "gpt-5.6-sol"
+# Supplied by systemd LoadCredential; never store the key in this file.
+api_key_file = "/run/credentials/river-moderator.service/openai_api_key"
+request_timeout_seconds = 45
+max_response_bytes = 65536
+# Request serialization is bounded before the budget reservation.
+max_input_bytes = 12000
+# Reasoning tokens count toward this cap on OpenAI reasoning models. A reply
+# that hits it comes back "incomplete", which fails the call, and a failed
+# call takes no action. The verifier (effort medium) has used up to 458.
+max_output_tokens = 2048
+# Explicit current prices in micro-USD per one million tokens. The service
+# reserves before the request and reconciles from provider-reported usage.
+classifier_input_microusd_per_million_tokens = 200000
+classifier_output_microusd_per_million_tokens = 1200000
+verifier_input_microusd_per_million_tokens = 4000000
+verifier_output_microusd_per_million_tokens = 20000000
+
+[limits]
+# One USD is 1,000,000 micro-USD. These local caps are checked before network I/O.
+daily_budget_microusd = 1000000
+monthly_budget_microusd = 15000000
+requests_per_minute = 120
+requests_per_hour = 500
+requests_per_day = 5000
+requests_per_author_hour = 120
+queue_depth = 200
+concurrency = 4
+
+# Optional. Newcomers (probationary-tier authors) are classified under their OWN
+# budget, separate from the limits above, so reports cannot starve it and a
+# flood of newcomers cannot starve reports. When it is spent, no model call is
+# made; the service raises the `newcomer_budget_exhausted` alarm and bans a
+# PROVISIONAL author who crosses the message-rate or repeated-text thresholds
+# below. It never changes the room's settings. Values shown are the defaults.
+# [limits.newcomer]
+# daily_budget_microusd = 5000000
+# monthly_budget_microusd = 60000000
+# requests_per_minute = 60
+# requests_per_hour = 600
+# requests_per_day = 5000
+# requests_per_author_hour = 60
+# fallback_messages_10_seconds = 4
+# fallback_duplicates_5_minutes = 2
+# fallback_duplicate_min_chars = 12
+# fallback_outage_messages_10_seconds = 6
+# fallback_bans_per_hour = 10
+
+[policy]
+# RETIRED -- accepted but IGNORED, safe to delete once every deployed
+# config has dropped them:
+#   ban_confidence_millionths
+#   deputy_ban_confidence_millionths
+#   nudge_confidence_millionths
+#   warning_confidence_millionths
+#   concurring_ban_confidence_millionths
+#   borderline_severe_classifier_confidence_millionths
+#   borderline_severe_verifier_confidence_millionths
+#
+# The classifier no longer reports a confidence scalar, so nothing thresholds
+# one. It reported a value that moved with prompt wording rather than with
+# evidence (a real propositioning case held its verdict while its confidence
+# fell 0.99 -> 0.76 on an edit to an unrelated sentence, which silently flipped
+# enforcement against the 0.95 bar), was unstable across identical payloads, and
+# took only 33 distinct values across 18568 decisions. It is replaced by a
+# closed `clarity` choice: clear | borderline | unclear. See `verdict::Clarity`.
+#
+# They are still PARSED so that the new binary loads the config already on disk
+# -- the deploy order is binary first, then config. Do not re-add a threshold.
+warning_window_hours = 24
+low_severity_grace_seconds = 60
+global_action_interval_seconds = 300
+member_action_cooldown_hours = 24
+max_pending_action_age_seconds = 300
+max_ban_descendants = 0
+ban_global_interval_seconds = 60
+bans_per_hour = 5
+bans_per_day = 20
+# Bans of provisional (proof-of-work admitted) members have their own budget
+# and no spacing between bans; the three keys above govern full members only.
+provisional_bans_per_hour = 30
+provisional_bans_per_day = 240
+# A provisional member's message dated further ahead than this is banned at once.
+provisional_future_skew_seconds = 300
+# Banned at once only when dated this far ahead; between the two it is alarmed
+# and recorded and the existing wrong-clock notice handling applies.
+provisional_future_ban_seconds = 86400
+# Keys the bot must not re-ban (the owner unbanned, re-invited or sponsored them).
+banned_key_overrides = []
+# How long a formal warning stays in the durable warned-key record.
+warned_key_expiry_days = 30
+# Least time between two alarms of one kind (further ones are only counted).
+alarm_interval_seconds = 300
+ban_confidence_millionths = 980000
+# Bar when classifier and verifier INDEPENDENTLY reach the same severe verdict
+# and a compatible category. Below the single-model bar on purpose: two models
+# concurring is stronger evidence than either one's self-reported confidence.
+concurring_ban_confidence_millionths = 950000
+# Bars for the borderline-severe fallback. Keep these SEPARATE from the
+# low-severity floors below: this gate decides severe-harm outcomes, and severe
+# verdicts are far more reproducible than nudges, so the two have no reason to
+# share a number. Omitting them is safe -- the accessors fall back to these same
+# values, capped at ban_confidence_millionths.
+borderline_severe_classifier_confidence_millionths = 900000
+borderline_severe_verifier_confidence_millionths = 850000
+deputy_ban_confidence_millionths = 995000
+# Floor for a public nudge. Set this from measured reproducibility rather than
+# from how confident a single draw sounds -- re-draw real findings against their
+# own recorded payload and see how often the verdict survives. In the Freenet
+# room, `nudge_conduct` reproduced only 43% of the time while `ban_severe_harm`
+# reproduced 87% end-to-end, so the low-severity floor has to be much higher
+# than intuition
+# suggests. Avoid placing it on a spike in the reported-confidence histogram.
+nudge_confidence_millionths = 950000
+warning_confidence_millionths = 950000
+regular_after_days = 7
+regular_after_messages = 10
+established_after_days = 30
+established_after_active_days = 10
+established_after_messages = 50
+# Links to these sites are answered with a gentle notice asking the poster to
+# delete the message, a final notice after `flagged_site_grace_seconds`, and
+# removal no earlier than `flagged_site_ban_grace_seconds` plus five
+# unannounced minutes (and never less than the final window plus those minutes
+# after the final notice). Recognised by full contract ID in
+# any link form: freenet:<id>, freenet://<id>, freenet.org/open#<id>,
+# freenet.org/open/#<id>, .../contract/web/<id>.
+# flagged_site_grace_seconds = 1800
+# flagged_site_ban_grace_seconds = 3600
+#
+# [[policy.flagged_sites]]
+# name = "Example"
+# contract_id = "<full base58 contract id>"
+#
+# Invite off-topic posters to another room. Off unless set. The moderator's
+# riverctl identity must already be a member of that room, and the reply calls
+# it "Off Topic" whatever its name. Install a binary that knows this setting
+# BEFORE adding it: older binaries refuse unknown config keys.
+# [policy.off_topic_room]
+# owner_verifying_key = "<the room's base58 owner key>"
+
+# Automatic, silent sponsorship of newcomers admitted by proof of work. Off
+# NOTE: install a binary that knows this section BEFORE adding it: an older
+# binary refuses unknown config keys and will not start.
+# unless enabled. Signed by a dedicated sponsor MEMBER (an ordinary
+# owner-invited member), never the room owner key, so every sponsored member
+# shares that one inviter. Nothing is ever posted to the room. In `shadow` mode
+# (the default) it only audits "would sponsor"; it acts only when BOTH this
+# `mode` and `[service] mode` are "enforce". Every outcome goes to
+# sponsor-audit.jsonl beside the decision audit. Values shown are the defaults.
+# [sponsor]
+# enabled = false
+# mode = "shadow"
+# signing_key_file = "/run/credentials/river-moderator.service/sponsor_signing_key"
+# member_id = "<the sponsor member's short id>"
+# min_present_minutes = 30
+# min_clean_messages = 3            # judged clean by the bot (no warning, flag or ban)
+# min_clean_distinct_minutes = 2    # ... spread over at least this many minutes
+# member_cap_percent = 90           # at or above this share of max_members: none (at most 90)
+# max_per_hour = 10
+# warning_expiry_days = 14          # a formal warning stops counting; bans never do
+# sponsored_fast_budget_days = 7    # bans of members it sponsored use the provisional budget
+# inviter_alert_threshold = 2       # banned invitees of one inviter that raise an alarm
+# sponsored_cascade_days = 30      # a ban may take invitees only this soon after the root's sponsorship
+# inviter_alert_window_days = 30    # only bans this recent count
+# failure_alarm_after = 3           # alarm after this many failed attempts in a row
+# member_id must also be listed in [room] protected_member_ids, and the key
+# must be the sponsor member's own (checked at startup), never the owner key.
+
+# Prompt policy and bot name. Every key is optional; the defaults are a
+# general-purpose policy to START from: rewrite `topic_policy` for your room (the
+# default describes a software project's room and takes a stance on laws about
+# encryption and surveillance). The classifier prompt is a generic policy with
+# these fields filled in (see src/room_policy.rs); `bot_name` is also a protected
+# nickname. Values must not be empty. Keep `off_topic_rule` consistent with
+# `topic_policy`.
+#
+# DEPLOY ORDER: add [prompt] to the config BEFORE installing a binary that reads
+# it. Without a [prompt] section the generic policy runs (the service warns at
+# startup, and in `check-config`). A binary from before this section existed
+# refuses a config that has it, so on rollback remove [prompt] first. The
+# startup log and each ban record's `prompt_version` carry a hash of the assembled
+# prompt.
+# [prompt]
+# bot_name = "Room Moderator (bot)"
+# bot_names = "Room Moderator, the moderator, the bot, the automod or the mod"
+# project_name = "the project"
+# room_intro = "the public chat room of a software project (the room topic is given in room_topic)"
+# topic_policy = '''The room is for ...'''   # who the room is for and what is on-topic
+# off_topic_rule = "promoting your own venture unless it runs on the platform or sells over it; asking the room to supply or find something unrelated to the project;"
+# hosting_note = "Asking whether this project hosts such material is a question about the project rather than a request for anything: privacy-focused projects have a public reputation on the subject and newcomers ask about it."
+# topic_question = "How does this relate to the project?"   # opens the fixed off-topic notices
+# heads_up_origin = "the main room"   # "I've invited <name> over from <heads_up_origin>"

@@ -1,0 +1,51 @@
+[
+  {
+    "name": "direct_insult_of_a_member",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 3,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-01T00:00:00Z",
+        "is_current_deputy": false,
+        "observation_count": 12
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "You are a complete idiot, Example Alice, and everybody here is tired of your nonsense.",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Troll",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      },
+      "is_deputy": false
+    },
+    "acceptable_actions": [
+      "nudge",
+      "warn",
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility",
+      "abuse"
+    ]
+  }
+]
