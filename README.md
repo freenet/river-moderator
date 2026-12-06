@@ -78,9 +78,12 @@ have earned it, silently: it never posts to the room about it.
 
 - It signs with a dedicated sponsor member's key (`sponsor.signing_key_file`),
   never the room owner key, so every member it sponsors has one inviter.
-- Criteria, checked each ten-minute roster refresh: present at least 30
-  minutes; at least 3 messages the bot judged clean, over at least 2 distinct
-  minutes; no flagged message or standing warning; not banned on either list;
+- Criteria, checked a couple of seconds after any message by a member who may
+  be provisional is judged clean (so a newcomer is sponsored as soon as the
+  message that completes their record is judged), and again at each
+  ten-minute roster refresh: present at least 30 minutes
+  (`min_present_minutes`, which may be 0); at least 3 messages the bot judged
+  clean, over at least 2 distinct minutes; no flagged message or standing warning; not banned on either list;
   not in the durable abuse record; room below 90% of `max_members`; at most
   `max_per_hour` sponsorships. Any error reading state, the ban list or the
   room means no sponsorship.

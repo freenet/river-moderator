@@ -489,8 +489,41 @@ pub async fn init(config: &mut Config) -> Sponsor {
     }
 }
 
+/// A request for a sponsor sweep, made when a message is judged clean so a
+/// newcomer who has met the criteria is sponsored within seconds rather than
+/// at the next ten-minute roster refresh.
+///
+/// `fire` never blocks and never awaits: it is called from message processing.
+/// Requests coalesce. Any number made while no sweep is waiting become ONE
+/// stored permit, so a burst of judgments runs one sweep. The sweep itself is
+/// the same `Sponsor::sweep` the refresh loop runs, with all of its checks.
+#[derive(Clone, Default)]
+pub struct SweepTrigger(std::sync::Arc<tokio::sync::Notify>);
+
+impl SweepTrigger {
+    /// Ask for a sweep. Synchronous: `Notify::notify_one` stores at most one
+    /// permit and returns at once.
+    pub fn fire(&self) {
+        self.0.notify_one();
+    }
+
+    /// Wait for the next request.
+    pub async fn wait(&self) {
+        self.0.notified().await;
+    }
+
+    /// Consume a request already stored, if any, without waiting. Returns
+    /// whether there was one. Used to fold requests made during the settle
+    /// delay into the sweep about to run.
+    pub fn take(&self) -> bool {
+        let notified = self.0.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable()
+    }
+}
+
 /// Process-lifetime sponsorship state: the audit log and what has been logged
-/// already so a ten-minute sweep does not repeat itself.
+/// already so a repeated sweep does not log it again.
 pub struct Sponsor {
     audit: Option<SponsorAuditLog>,
     /// The sponsor identity's full key (verified at startup). Without it, no
@@ -501,6 +534,11 @@ pub struct Sponsor {
     last_full_warning: Mutex<Option<DateTime<Utc>>>,
     consecutive_failures: std::sync::atomic::AtomicU32,
     rotation: std::sync::atomic::AtomicUsize,
+    /// Held for the whole of a sweep, so the periodic sweep and one triggered
+    /// by a judgment never run at the same time.
+    sweep_lock: tokio::sync::Mutex<()>,
+    /// Sweeps finished, for the logs and for tests that wait on a sweep.
+    sweeps_completed: std::sync::atomic::AtomicU64,
 }
 
 impl Sponsor {
@@ -513,7 +551,15 @@ impl Sponsor {
             last_full_warning: Mutex::default(),
             consecutive_failures: Default::default(),
             rotation: Default::default(),
+            sweep_lock: tokio::sync::Mutex::new(()),
+            sweeps_completed: Default::default(),
         }
+    }
+
+    /// How many sweeps have finished in this process.
+    pub fn sweeps_completed(&self) -> u64 {
+        self.sweeps_completed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// One pass. Sponsorship runs only when enabled; the inviter alert runs
@@ -524,6 +570,22 @@ impl Sponsor {
     /// a fresh read fails. Sponsorship reads its own fresh roster, so a member
     /// mid-ban is not judged on a roster minutes old.
     pub async fn sweep(
+        &self,
+        config: &Config,
+        state: &ModerationState,
+        members: &MemberRegistry,
+        roster_hint: &RoomRoster,
+    ) {
+        // One sweep at a time: the periodic sweep and a triggered one wait for
+        // each other rather than reading the same evidence side by side.
+        let _serialized = self.sweep_lock.lock().await;
+        self.sweep_serialized(config, state, members, roster_hint)
+            .await;
+        self.sweeps_completed
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    async fn sweep_serialized(
         &self,
         config: &Config,
         state: &ModerationState,
@@ -1552,6 +1614,49 @@ esac
         // And it is not repeated.
         rig.sweep().await;
         assert_eq!(rig.calls("member sponsor").len(), 1);
+    }
+
+    /// The periodic sweep and a triggered one never run at once: a sweep
+    /// waits for the lock, and the two together sponsor a member once.
+    #[tokio::test]
+    async fn sweeps_are_serialized_and_two_at_once_sponsor_once() {
+        let rig = Rig::new();
+        rig.set_members(&["NEWC0001"]);
+        rig.earn("NEWC0001");
+        let held = rig.sponsor.sweep_lock.lock().await;
+        let both = async { tokio::join!(rig.sweep(), rig.sweep()) };
+        tokio::pin!(both);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut both)
+                .await
+                .is_err(),
+            "no sweep runs while another holds the lock"
+        );
+        assert_eq!(rig.sponsor.sweeps_completed(), 0);
+        assert!(
+            rig.calls("member list").is_empty(),
+            "nothing was read either"
+        );
+        drop(held);
+        both.await;
+        assert_eq!(rig.sponsor.sweeps_completed(), 2);
+        assert_eq!(rig.calls("member sponsor").len(), 1);
+    }
+
+    /// Requests coalesce: any number of them leave one to take.
+    #[tokio::test]
+    async fn sweep_requests_coalesce_into_one() {
+        let trigger = SweepTrigger::default();
+        assert!(!trigger.take(), "nothing asked yet");
+        for _ in 0..100 {
+            trigger.fire();
+        }
+        assert!(trigger.take());
+        assert!(!trigger.take(), "a hundred requests are one sweep");
+        trigger.fire();
+        tokio::time::timeout(std::time::Duration::from_secs(1), trigger.wait())
+            .await
+            .expect("a stored request wakes the waiter");
     }
 
     #[tokio::test]
