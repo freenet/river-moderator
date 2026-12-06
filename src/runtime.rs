@@ -13846,6 +13846,55 @@ esac
             task.abort();
         }
 
+        /// A named member with a message seen but not yet judged is refused by
+        /// the local check, so it neither asks for a sweep nor loops: an
+        /// explicit request is answered once, with no sweep, and nothing
+        /// re-arms the trigger afterwards.
+        #[tokio::test]
+        async fn a_pending_message_does_not_loop_the_trigger() {
+            let mut live = Live::scripted(
+                &[("NEWCOMER", true)],
+                &["allow:none", "allow:none", "allow:none"],
+            )
+            .await;
+            sponsorable_newcomer(&mut live);
+            let sponsor = test_sponsor(&live);
+            // Seen, never judged: pending.
+            let unjudged = VerifiedMessage {
+                message_id: "NEWCOMER-pending".into(),
+                room_owner: OWNER.into(),
+                author_id: "NEWCOMER".into(),
+                nickname: "newcomer".into(),
+                content: ORDINARY.into(),
+                author_claimed_at: live.base - Duration::seconds(2900),
+                first_observed_at: live.base - Duration::seconds(2900),
+                edited: false,
+                reply_to_message_id: None,
+                reply_to_author_id: None,
+                mentions: None,
+                author_verifying_key: Some("KEYNEWCOMER".into()),
+            };
+            note_for_sponsorship(&live.config, &live.state, &unjudged);
+            assert!(live.rows("NEWCOMER").iter().any(|r| r.pending));
+            let task = spawn_trigger_loop(&live, &sponsor, 10);
+            for (n, at) in [(1, -2800), (2, -2700), (3, -2600)] {
+                live.send("NEWCOMER", n, ORDINARY, at, at).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(
+                live.sponsor_trigger.handled(),
+                0,
+                "three clean messages, no request"
+            );
+            live.sponsor_trigger.fire("NEWCOMER", "KEYNEWCOMER");
+            until_handled(&live.sponsor_trigger, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(live.sponsor_trigger.handled(), 1, "answered once, no loop");
+            assert_eq!(sponsor.sweeps_completed(), 0);
+            assert!(sponsor_calls(&live).is_empty());
+            task.abort();
+        }
+
         /// What the triggered path does for a newcomer who has the clean
         /// messages but is barred: `(requests answered, sweeps, sponsor calls)`.
         async fn triggered_outcome(setup: impl FnOnce(&mut Live)) -> (u64, u64, usize) {
