@@ -81,7 +81,9 @@ have earned it, silently: it never posts to the room about it.
 - Criteria, checked a couple of seconds after any message by a member who may
   be provisional is judged clean (so a newcomer is sponsored as soon as the
   message that completes their record is judged), and again at each
-  ten-minute roster refresh: present at least 30 minutes
+  ten-minute roster refresh. The check after a judgment first reads only the
+  bot's own records, with no model call and no riverctl call; the room is read
+  only when the member may qualify. Criteria: present at least 30 minutes
   (`min_present_minutes`, which may be 0); at least 3 messages the bot judged
   clean, over at least 2 distinct minutes; no flagged message or standing warning; not banned on either list;
   not in the durable abuse record; room below 90% of `max_members`; at most

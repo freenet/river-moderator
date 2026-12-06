@@ -447,6 +447,66 @@ fn has_pending_judgment(
     Ok(false)
 }
 
+/// Evaluate one candidate from LOCAL state only: the judgments recorded for
+/// their key, the abuse record, sponsorship and warning records. Makes no
+/// riverctl and no model call. `currently_banned` is the one fact read from the
+/// room; the sweep passes the ban list it read, and the triggered pre-check
+/// passes `false` (the sweep then reads the list before anything is signed).
+pub fn evaluate_candidate(
+    state: &ModerationState,
+    sponsor: &SponsorConfig,
+    room_owner: &str,
+    member_id: &str,
+    key: &str,
+    now: DateTime<Utc>,
+    currently_banned: bool,
+) -> Result<std::result::Result<Evidence, Refusal>> {
+    // Evidence is this KEY's own: a row carries the key that signed the
+    // message. A key that later took a departed newcomer's label
+    // inherits none of their judgments. A row without a key (written
+    // before keys were reported) can still BLOCK (a flag, a pending
+    // message) but never counts as clean.
+    let all: Vec<JudgmentRecord> = state
+        .judgments_of(room_owner, member_id)?
+        .into_iter()
+        .filter(|j| match j.author_key.as_deref() {
+            Some(k) => k == key,
+            None => !j.clean || j.pending,
+        })
+        .collect();
+    let mut judgments = Vec::new();
+    for j in &all {
+        // A deleted message drops out of the CLEAN count only. A
+        // flag stays whatever happens to the message, and an
+        // unreadable deletion status refuses the candidate.
+        if j.clean && state.message_is_deleted(room_owner, &j.message_id)? {
+            continue;
+        }
+        judgments.push(j.clone());
+    }
+    // First seen: this key's own earliest message.
+    let first_seen = all
+        .iter()
+        .filter(|j| j.author_key.as_deref() == Some(key))
+        .map(|j| j.message_at)
+        .min();
+    let facts = Facts {
+        now,
+        first_seen,
+        judgments: &judgments,
+        currently_banned,
+        abuse: abuse_record(state, sponsor, room_owner, member_id, key, now)?,
+        already_sponsored: state.sponsored_key(room_owner, key)?.is_some(),
+        active_warning: state
+            .latest_active_warning(room_owner, member_id, now, |_| true)?
+            .is_some(),
+        unjudged_message: has_unjudged_message(state, room_owner, member_id, &all)?
+            || has_pending_judgment(state, room_owner, &all)?,
+        action_in_flight: state.member_has_action_in_flight(room_owner, member_id, Some(key))?,
+    };
+    Ok(evaluate(sponsor, &facts))
+}
+
 /// Build the sponsor at startup. Sponsorship stays enabled only if the sponsor
 /// key is verified (not the owner's, and the configured member) and the audit
 /// log opens; otherwise it is DISABLED for this run with an alarm and the
@@ -495,31 +555,106 @@ pub async fn init(config: &mut Config) -> Sponsor {
 ///
 /// `fire` never blocks and never awaits: it is called from message processing.
 /// Requests coalesce. Any number made while no sweep is waiting become ONE
-/// stored permit, so a burst of judgments runs one sweep. The sweep itself is
-/// the same `Sponsor::sweep` the refresh loop runs, with all of its checks.
+/// stored permit plus the set of members they named, so a burst of judgments
+/// is answered by one check (see `worth_a_sweep`) and at most one sweep. The
+/// sweep itself is the same `Sponsor::sweep` the refresh loop runs, with all of
+/// its checks.
 #[derive(Clone, Default)]
-pub struct SweepTrigger(std::sync::Arc<tokio::sync::Notify>);
+pub struct SweepTrigger(std::sync::Arc<TriggerInner>);
+
+#[derive(Default)]
+struct TriggerInner {
+    notify: tokio::sync::Notify,
+    /// `(member_id, key)` named by requests not yet answered.
+    candidates: Mutex<HashSet<(String, String)>>,
+    /// Requests answered, for tests that wait on one.
+    handled: std::sync::atomic::AtomicU64,
+}
+
+/// At most this many members wait on one trigger. Past it a request still
+/// wakes the loop but is not checked by name; the periodic sweep covers it.
+const MAX_TRIGGER_CANDIDATES: usize = 1024;
 
 impl SweepTrigger {
-    /// Ask for a sweep. Synchronous: `Notify::notify_one` stores at most one
-    /// permit and returns at once.
-    pub fn fire(&self) {
-        self.0.notify_one();
+    /// Ask for a sweep on behalf of the member whose message was judged clean.
+    /// Synchronous: a short uncontended `std` lock and `Notify::notify_one`,
+    /// which stores at most one permit and returns at once.
+    pub fn fire(&self, member_id: &str, key: &str) {
+        if let Ok(mut candidates) = self.0.candidates.lock() {
+            if candidates.len() < MAX_TRIGGER_CANDIDATES {
+                candidates.insert((member_id.to_owned(), key.to_owned()));
+            }
+        }
+        self.0.notify.notify_one();
     }
 
     /// Wait for the next request.
     pub async fn wait(&self) {
-        self.0.notified().await;
+        self.0.notify.notified().await;
     }
 
-    /// Consume a request already stored, if any, without waiting. Returns
-    /// whether there was one. Used to fold requests made during the settle
-    /// delay into the sweep about to run.
-    pub fn take(&self) -> bool {
-        let notified = self.0.notified();
+    /// Take every request made so far: consume a stored permit, if any, and
+    /// return the members named. Folds requests made during the settle delay
+    /// into the check about to run.
+    pub fn take(&self) -> Vec<(String, String)> {
+        let notified = self.0.notify.notified();
         tokio::pin!(notified);
-        notified.as_mut().enable()
+        notified.as_mut().enable();
+        match self.0.candidates.lock() {
+            Ok(mut candidates) => candidates.drain().collect(),
+            Err(_) => Vec::new(),
+        }
     }
+
+    /// Record that a request was answered (checked, and swept or not).
+    pub fn mark_handled(&self) {
+        self.0
+            .handled
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Requests answered so far.
+    pub fn handled(&self) -> u64 {
+        self.0.handled.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Whether a triggered request is worth a sweep, from LOCAL state only: no
+/// riverctl call and no model call. True when sponsorship is enabled, the hourly
+/// cap has room, and one of the named members passes `evaluate_candidate` (the
+/// sweep's own evaluation) on what is recorded for their key, with the ban list
+/// not yet read. Any error is false. This can only hold a sweep back: the sweep
+/// that follows reads the room and repeats every check before anything is
+/// signed. It keeps the sweep's order (cheap local checks before any riverctl
+/// call), so a request for someone who does not yet qualify costs nothing.
+pub fn worth_a_sweep(
+    config: &Config,
+    state: &ModerationState,
+    candidates: &[(String, String)],
+    now: DateTime<Utc>,
+) -> bool {
+    let sponsor = &config.sponsor;
+    let room_owner = &config.room.owner_verifying_key;
+    if !sponsor.enabled || candidates.is_empty() {
+        return false;
+    }
+    match state.sponsorships_in_last_hour(room_owner, now) {
+        Ok(used) if used < sponsor.max_per_hour => {}
+        Ok(_) => return false,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "could not read the hourly sponsorship count");
+            return false;
+        }
+    }
+    candidates.iter().any(|(member_id, key)| {
+        Some(member_id.as_str()) != sponsor.member_id.as_deref()
+            && !config.room.protected_member_ids.contains(member_id)
+            && !config.room.service_member_ids.contains(member_id)
+            && matches!(
+                evaluate_candidate(state, sponsor, room_owner, member_id, key, now, false),
+                Ok(Ok(_))
+            )
+    })
 }
 
 /// Process-lifetime sponsorship state: the audit log and what has been logged
@@ -776,56 +911,15 @@ impl Sponsor {
             if slots == 0 {
                 break;
             }
-            let evaluated = (|| -> Result<std::result::Result<Evidence, Refusal>> {
-                // Evidence is this KEY's own: a row carries the key that signed the
-                // message. A key that later took a departed newcomer's label
-                // inherits none of their judgments. A row without a key (written
-                // before keys were reported) can still BLOCK (a flag, a pending
-                // message) but never counts as clean.
-                let all: Vec<JudgmentRecord> = state
-                    .judgments_of(room_owner, member_id)?
-                    .into_iter()
-                    .filter(|j| match j.author_key.as_deref() {
-                        Some(k) => k == key.as_str(),
-                        None => !j.clean || j.pending,
-                    })
-                    .collect();
-                let mut judgments = Vec::new();
-                for j in &all {
-                    // A deleted message drops out of the CLEAN count only. A
-                    // flag stays whatever happens to the message, and an
-                    // unreadable deletion status refuses the candidate.
-                    if j.clean && state.message_is_deleted(room_owner, &j.message_id)? {
-                        continue;
-                    }
-                    judgments.push(j.clone());
-                }
-                // First seen: this key's own earliest message.
-                let first_seen = all
-                    .iter()
-                    .filter(|j| j.author_key.as_deref() == Some(key.as_str()))
-                    .map(|j| j.message_at)
-                    .min();
-                let facts = Facts {
-                    now,
-                    first_seen,
-                    judgments: &judgments,
-                    currently_banned: banned.contains(member_id),
-                    abuse: abuse_record(state, sponsor, room_owner, member_id, key, now)?,
-                    already_sponsored: state.sponsored_key(room_owner, key)?.is_some(),
-                    active_warning: state
-                        .latest_active_warning(room_owner, member_id, now, |_| true)?
-                        .is_some(),
-                    unjudged_message: has_unjudged_message(state, room_owner, member_id, &all)?
-                        || has_pending_judgment(state, room_owner, &all)?,
-                    action_in_flight: state.member_has_action_in_flight(
-                        room_owner,
-                        member_id,
-                        Some(key),
-                    )?,
-                };
-                Ok(evaluate(sponsor, &facts))
-            })();
+            let evaluated = evaluate_candidate(
+                state,
+                sponsor,
+                room_owner,
+                member_id,
+                key,
+                now,
+                banned.contains(member_id),
+            );
             let evidence = match evaluated {
                 Err(error) => {
                     tracing::error!(
@@ -1647,13 +1741,28 @@ esac
     #[tokio::test]
     async fn sweep_requests_coalesce_into_one() {
         let trigger = SweepTrigger::default();
-        assert!(!trigger.take(), "nothing asked yet");
-        for _ in 0..100 {
-            trigger.fire();
+        assert!(trigger.take().is_empty(), "nothing asked yet");
+        for n in 0..100 {
+            trigger.fire(&format!("M{}", n % 2), &format!("KEYM{}", n % 2));
         }
-        assert!(trigger.take());
-        assert!(!trigger.take(), "a hundred requests are one sweep");
-        trigger.fire();
+        let mut taken = trigger.take();
+        taken.sort();
+        assert_eq!(
+            taken,
+            vec![
+                ("M0".to_owned(), "KEYM0".to_owned()),
+                ("M1".to_owned(), "KEYM1".to_owned())
+            ],
+            "a hundred requests are one check of the two members named"
+        );
+        assert!(trigger.take().is_empty());
+        // The permit was consumed with them: nothing is left to wake a waiter.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), trigger.wait())
+                .await
+                .is_err()
+        );
+        trigger.fire("M0", "KEYM0");
         tokio::time::timeout(std::time::Duration::from_secs(1), trigger.wait())
             .await
             .expect("a stored request wakes the waiter");

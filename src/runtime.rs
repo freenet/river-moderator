@@ -863,8 +863,11 @@ async fn reader_loop(config: Arc<Config>, sender: mpsc::Sender<Queued>) {
 /// of a burst of messages are all recorded and fold into one sweep.
 const SPONSOR_TRIGGER_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Run a sponsor sweep whenever a clean judgment asks for one (see
-/// `may_be_sponsorable`). The sweep is the refresh loop's own
+/// Answer the requests clean judgments make (see `sponsorable_key`). First a
+/// check of the members named against LOCAL state only
+/// (`crate::sponsor::worth_a_sweep`: no riverctl call, no model call), so a
+/// request for someone who does not yet qualify costs nothing. Only if one may
+/// qualify does it run a sweep, which is the refresh loop's own
 /// `Sponsor::sweep`, with every check it makes (a fresh roster read, the ban
 /// lists, the abuse record, `max_per_hour`, the member cap, the enforce-mode
 /// gates, the audit); `Sponsor::sweep` holds a lock, so this sweep and the
@@ -883,32 +886,40 @@ async fn sponsor_trigger_loop(
     trigger: crate::sponsor::SweepTrigger,
     settle: std::time::Duration,
 ) {
+    // Never a model call: this loop holds no model client, and nothing it
+    // calls takes one. It reads only judgments already recorded.
     loop {
         trigger.wait().await;
         tokio::time::sleep(settle).await;
-        // Requests made during the settle are answered by this sweep.
-        trigger.take();
-        let hint = roster.read().await.clone();
-        sponsor.sweep(&config, &state, &members, &hint).await;
+        // Requests made during the settle are answered by this check.
+        let candidates = trigger.take();
+        if crate::sponsor::worth_a_sweep(&config, &state, &candidates, Utc::now()) {
+            let hint = roster.read().await.clone();
+            sponsor.sweep(&config, &state, &members, &hint).await;
+        }
+        trigger.mark_handled();
     }
 }
 
-/// Whether a clean judgment of this message should ask for a sponsor sweep:
-/// sponsorship is enabled and the author, by key, is not a full member of the
-/// last roster read. The roster can be ten minutes old, so an author it does
-/// not list at all (a newcomer since) does ask; the sweep reads a fresh roster
-/// and decides. This only saves sweeps for members who cannot be candidates.
-fn may_be_sponsorable(config: &Config, roster: &RoomRoster, message: &VerifiedMessage) -> bool {
+/// The author's key, when a clean judgment of this message should ask for a
+/// sponsor check: sponsorship is enabled and the author, by key, is not a full
+/// member of the last roster read. The roster can be ten minutes old, so an
+/// author it does not list at all (a newcomer since) does ask; the sweep reads a
+/// fresh roster and decides. This only saves checks for members who cannot be
+/// candidates.
+fn sponsorable_key(
+    config: &Config,
+    roster: &RoomRoster,
+    message: &VerifiedMessage,
+) -> Option<String> {
     if !config.sponsor.enabled {
-        return false;
+        return None;
     }
     // Evidence is counted by key: a message without one never counts clean.
-    let Some(key) = message.author_verifying_key.as_deref() else {
-        return false;
-    };
+    let key = message.author_verifying_key.as_deref()?;
     let listed_full =
         roster.label_of_key.contains_key(key) && !roster.provisional_keys.contains(key);
-    !listed_full
+    (!listed_full).then(|| key.to_owned())
 }
 
 /// Re-read deputy standing and nicknames periodically, and record every
@@ -1918,11 +1929,11 @@ async fn process_message(
         };
         if !is_report || judged_as != JudgedAs::Clean {
             record_message_judgment(&state, &message, &decision_id, judged_as);
-            if judged_as == JudgedAs::Clean
-                && may_be_sponsorable(&config, &*roster.read().await, &message)
-            {
-                // Synchronous and coalescing: never blocks this task.
-                sponsor_trigger.fire();
+            if judged_as == JudgedAs::Clean {
+                if let Some(key) = sponsorable_key(&config, &*roster.read().await, &message) {
+                    // Synchronous and coalescing: never blocks this task.
+                    sponsor_trigger.fire(&message.author_id, &key);
+                }
             }
         }
     }
@@ -9924,7 +9935,7 @@ mod tests {
         // Only a clean judgment asks for an immediate sponsor sweep, and only
         // after it is recorded, so the sweep reads it.
         assert!(squashed[start..].contains(
-            "record_message_judgment(&state,&message,&decision_id,judged_as);ifjudged_as==JudgedAs::Clean&&may_be_sponsorable(&config,&*roster.read().await,&message){//Synchronousandcoalescing:neverblocksthistask.sponsor_trigger.fire();}}}"
+            "record_message_judgment(&state,&message,&decision_id,judged_as);ifjudged_as==JudgedAs::Clean{ifletSome(key)=sponsorable_key(&config,&*roster.read().await,&message){//Synchronousandcoalescing:neverblocksthistask.sponsor_trigger.fire(&message.author_id,&key);}}}}"
         ));
         assert!(
             squashed[start..].contains("if!is_routine_join_notice(&message){//"),
@@ -13532,18 +13543,35 @@ esac
             .unwrap_or_else(|_| panic!("{n} sweeps did not finish"));
         }
 
-        fn sponsor_calls(live: &Live) -> Vec<String> {
+        async fn until_handled(trigger: &crate::sponsor::SweepTrigger, n: u64) {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while trigger.handled() < n {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{n} requests were not answered"));
+        }
+
+        fn riverctl_calls(live: &Live) -> Vec<String> {
             std::fs::read_to_string(live.control.join("calls.log"))
                 .unwrap_or_default()
                 .lines()
-                .filter(|l| l.contains("member sponsor"))
                 .map(str::to_owned)
                 .collect()
         }
 
+        fn sponsor_calls(live: &Live) -> Vec<String> {
+            riverctl_calls(live)
+                .into_iter()
+                .filter(|l| l.contains("member sponsor"))
+                .collect()
+        }
+
         /// The newcomer is sponsored as soon as the judgment that completes
-        /// their evidence lands, with no roster refresh at all: the first clean
-        /// message runs a sweep that refuses, the second one that sponsors.
+        /// their evidence lands, with no roster refresh at all. The first clean
+        /// message is checked against local state only and costs no riverctl
+        /// call and no sweep; the second runs a sweep that sponsors.
         #[tokio::test]
         async fn a_newcomers_second_clean_judgment_sponsors_them_at_once() {
             let mut live =
@@ -13552,22 +13580,30 @@ esac
             let sponsor = test_sponsor(&live);
             let task = spawn_trigger_loop(&live, &sponsor, 10);
             live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
-            until_sweeps(&sponsor, 1).await;
-            assert!(
-                sponsor_calls(&live).is_empty(),
+            let before = riverctl_calls(&live);
+            until_handled(&live.sponsor_trigger, 1).await;
+            assert_eq!(
+                sponsor.sweeps_completed(),
+                0,
                 "one clean message is not enough"
             );
+            assert_eq!(
+                riverctl_calls(&live),
+                before,
+                "a request for someone who does not qualify calls riverctl not at all"
+            );
             live.send("NEWCOMER", 2, ORDINARY, -2700, -2700).await;
-            until_sweeps(&sponsor, 2).await;
+            until_sweeps(&sponsor, 1).await;
             let calls = sponsor_calls(&live);
             assert_eq!(calls.len(), 1, "{calls:?}");
             assert!(calls[0].contains("KEYNEWCOMER"), "{}", calls[0]);
             task.abort();
         }
 
-        /// A burst of judgments, plus a periodic sweep landing at the same
-        /// moment, sponsors the newcomer once: the requests fold into one
-        /// triggered sweep, and the two sweeps take turns.
+        /// A burst of judgments is answered by one check and one sweep, and
+        /// sponsors the newcomer once; a periodic sweep after it sponsors no one
+        /// again. (Two sweeps at once are serialized: see the sponsor.rs test
+        /// `sweeps_are_serialized_and_two_at_once_sponsor_once`.)
         #[tokio::test]
         async fn a_burst_of_clean_judgments_sponsors_once() {
             let mut live = Live::scripted(
@@ -13581,10 +13617,15 @@ esac
                 live.send("NEWCOMER", n, ORDINARY, at, at).await;
             }
             for _ in 0..50 {
-                live.sponsor_trigger.fire();
+                live.sponsor_trigger.fire("NEWCOMER", "KEYNEWCOMER");
             }
             let task = spawn_trigger_loop(&live, &sponsor, 50);
-            // The periodic sweep, at the same time.
+            until_handled(&live.sponsor_trigger, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(live.sponsor_trigger.handled(), 1, "53 requests, one check");
+            assert_eq!(sponsor.sweeps_completed(), 1, "and one sweep");
+            assert_eq!(sponsor_calls(&live).len(), 1);
+            // The periodic sweep, afterwards.
             sponsor
                 .sweep(
                     &live.config,
@@ -13593,13 +13634,6 @@ esac
                     &RoomRoster::default(),
                 )
                 .await;
-            until_sweeps(&sponsor, 2).await;
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            assert_eq!(
-                sponsor.sweeps_completed(),
-                2,
-                "53 requests made one triggered sweep"
-            );
             let calls = sponsor_calls(&live);
             assert_eq!(calls.len(), 1, "{calls:?}");
             task.abort();
@@ -13618,19 +13652,23 @@ esac
                 live.rows("NEWCOMER").iter().any(|r| !r.clean && !r.pending),
                 "the message was judged and flagged"
             );
-            assert!(!live.sponsor_trigger.take(), "a flag never asks");
+            assert!(live.sponsor_trigger.take().is_empty(), "a flag never asks");
 
             // Positive control: the same path, judged clean, does ask.
             let mut live = Live::scripted(&[("NEWCOMER", true)], &["allow:none"]).await;
             sponsorable_newcomer(&mut live);
             live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
-            assert!(live.sponsor_trigger.take(), "a clean judgment asks");
+            assert_eq!(
+                live.sponsor_trigger.take(),
+                vec![("NEWCOMER".to_owned(), "KEYNEWCOMER".to_owned())],
+                "a clean judgment asks, naming the author's key"
+            );
 
             let mut live = Live::scripted(&[("NEWCOMER", true)], &["allow:none"]).await;
             sponsorable_newcomer(&mut live);
             live.tweak(|c| c.sponsor.enabled = false);
             live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
-            assert!(!live.sponsor_trigger.take(), "sponsorship off");
+            assert!(live.sponsor_trigger.take().is_empty(), "sponsorship off");
 
             let mut live = Live::scripted(&[("FULLMEMB", false)], &["allow:none"]).await;
             sponsorable_newcomer(&mut live);
@@ -13644,7 +13682,10 @@ esac
                 live.rows("FULLMEMB").iter().any(|r| r.clean),
                 "judged clean"
             );
-            assert!(!live.sponsor_trigger.take(), "a listed full member");
+            assert!(
+                live.sponsor_trigger.take().is_empty(),
+                "a listed full member"
+            );
         }
 
         /// The request made from message processing never waits: `fire` is a
@@ -13655,7 +13696,7 @@ esac
         fn the_sweep_request_never_awaits() {
             let sponsor_src = include_str!("sponsor.rs");
             let start = sponsor_src
-                .find("pub fn fire(&self) {")
+                .find("pub fn fire(&self, member_id: &str, key: &str) {")
                 .expect("fire is a plain fn");
             let body = &sponsor_src[start..start + sponsor_src[start..].find("\n    }").unwrap()];
             assert!(body.contains(".notify_one()"), "{body}");
@@ -13670,10 +13711,59 @@ esac
             let body = &squashed
                 [start..start + squashed[start..].find("fnnote_for_sponsorship(").unwrap()];
             assert!(
-                body.contains("sponsor_trigger.fire();"),
+                body.contains("sponsor_trigger.fire(&message.author_id,&key);"),
                 "the trigger is fired"
             );
-            assert!(!body.contains("sponsor_trigger.fire().await"));
+            assert!(!body.contains("sponsor_trigger.fire(&message.author_id,&key).await"));
+        }
+
+        /// The triggered check makes no model call: it reads only judgments
+        /// already recorded. The trigger loop holds no model client, and nothing
+        /// it reaches (sponsor.rs, and the riverctl and state modules the sweep
+        /// calls) names a model client, so no path to one exists.
+        #[test]
+        fn the_triggered_sponsor_check_never_reaches_a_model() {
+            let loop_code = code_between(
+                &squashed_code_only(),
+                "asyncfnsponsor_trigger_loop(",
+                "fnsponsorable_key(",
+            );
+            assert!(loop_code.contains("crate::sponsor::worth_a_sweep("));
+            for forbidden in ["model", "Model", "classif", "verifier"] {
+                assert!(
+                    !loop_code.contains(forbidden),
+                    "the trigger loop mentions {forbidden}"
+                );
+            }
+            let code_only = |source: &str| -> String {
+                source
+                    .split_once("mod tests")
+                    .map(|(before, _)| before)
+                    .expect("test module marker missing")
+                    .lines()
+                    .filter(|line| !line.trim_start().starts_with("//"))
+                    .map(|line| line.split(" //").next().unwrap_or(line))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            for (name, source) in [
+                ("sponsor.rs", include_str!("sponsor.rs")),
+                ("river_action.rs", include_str!("river_action.rs")),
+                ("state.rs", include_str!("state.rs")),
+                ("membership.rs", include_str!("membership.rs")),
+            ] {
+                let code = code_only(source);
+                for forbidden in [
+                    "openai_model",
+                    "local_model",
+                    "crate::model",
+                    "crate::classifier",
+                    "ModelClient",
+                    "reqwest",
+                ] {
+                    assert!(!code.contains(forbidden), "{name} names {forbidden}");
+                }
+            }
         }
 
         /// Messages that are never judged are not noted pending, and nothing is
