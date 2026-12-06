@@ -117,7 +117,9 @@ pub fn evaluate(config: &SponsorConfig, facts: &Facts<'_>) -> Result<Evidence, R
         return Err(Refusal::UnjudgedMessage);
     }
     let first_seen = facts.first_seen.ok_or(Refusal::NoFirstSeen)?;
-    let present = facts.now - first_seen;
+    // Clamped: a first message dated ahead of the clock is present now, not
+    // "negatively" present, so `min_present_minutes = 0` still admits it.
+    let present = (facts.now - first_seen).max(Duration::zero());
     if present < Duration::minutes(config.min_present_minutes as i64) {
         return Err(Refusal::NotPresentLongEnough);
     }
@@ -621,9 +623,11 @@ impl SweepTrigger {
 
 /// Whether a triggered request is worth a sweep, from LOCAL state only: no
 /// riverctl call and no model call. True when sponsorship is enabled, the hourly
-/// cap has room, and one of the named members passes `evaluate_candidate` (the
-/// sweep's own evaluation) on what is recorded for their key, with the ban list
-/// not yet read. Any error is false. This can only hold a sweep back: the sweep
+/// cap has room, and one of the named members has had no sponsorship attempt in
+/// the last hour and passes `evaluate_candidate` (the sweep's own evaluation:
+/// clean-message count and spread, no flag, warning or abuse record, not
+/// already sponsored) on what is recorded for their key, with the ban list not
+/// yet read. Called before a request is made and again before the sweep. Any error is false. This can only hold a sweep back: the sweep
 /// that follows reads the room and repeats every check before anything is
 /// signed. It keeps the sweep's order (cheap local checks before any riverctl
 /// call), so a request for someone who does not yet qualify costs nothing.
@@ -650,6 +654,10 @@ pub fn worth_a_sweep(
         Some(member_id.as_str()) != sponsor.member_id.as_deref()
             && !config.room.protected_member_ids.contains(member_id)
             && !config.room.service_member_ids.contains(member_id)
+            && matches!(
+                state.sponsor_attempted_within_hour(room_owner, key, now),
+                Ok(false)
+            )
             && matches!(
                 evaluate_candidate(state, sponsor, room_owner, member_id, key, now, false),
                 Ok(Ok(_))
@@ -689,6 +697,12 @@ impl Sponsor {
             sweep_lock: tokio::sync::Mutex::new(()),
             sweeps_completed: Default::default(),
         }
+    }
+
+    /// Hold the sweep lock, as a sweep in progress does.
+    #[cfg(test)]
+    pub(crate) async fn hold_sweep_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sweep_lock.lock().await
     }
 
     /// How many sweeps have finished in this process.
@@ -1261,6 +1275,26 @@ mod tests {
             unjudged_message: false,
             action_in_flight: false,
         }
+    }
+
+    /// A first message dated ahead of the clock counts as present now, not as
+    /// negative presence: with `min_present_minutes = 0` it passes.
+    #[test]
+    fn a_future_first_message_is_present_now_not_negatively() {
+        let judgments = good_judgments();
+        let mut f = facts(&judgments);
+        f.first_seen = Some(Utc::now() + Duration::minutes(5));
+        let cfg = SponsorConfig {
+            min_present_minutes: 0,
+            ..SponsorConfig::default()
+        };
+        let evidence = evaluate(&cfg, &f).expect("present, with no minimum");
+        assert_eq!(evidence.present_minutes, 0);
+        assert_eq!(
+            evaluate(&SponsorConfig::default(), &f).unwrap_err(),
+            Refusal::NotPresentLongEnough,
+            "a positive minimum still applies"
+        );
     }
 
     #[test]
