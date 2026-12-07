@@ -2737,6 +2737,31 @@ impl ModerationState {
         Ok(count)
     }
 
+    /// Whether a sponsorship of this key (or label, when keyless) was attempted
+    /// in the hour before `now`: the same test `claim_sponsorship` refuses with
+    /// `RecentAttempt`, readable without claiming anything.
+    pub fn sponsor_attempted_within_hour(
+        &self,
+        room_owner: &str,
+        marker: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(SPONSOR_ACTIONS)?;
+        let prefix = format!("{room_owner}:");
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            if !key.value().starts_with(&prefix) {
+                continue;
+            }
+            let action: SponsorActionRecord = serde_json::from_slice(value.value())?;
+            if action.at > now - Duration::hours(1) && action.marker == marker {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Persist the sponsorship record and consume an hourly slot in one
     /// transaction, BEFORE riverctl is called: a crash mid-call leaves the
     /// record (a sponsorship that may have happened) rather than losing it.

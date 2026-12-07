@@ -78,12 +78,26 @@ have earned it, silently: it never posts to the room about it.
 
 - It signs with a dedicated sponsor member's key (`sponsor.signing_key_file`),
   never the room owner key, so every member it sponsors has one inviter.
-- Criteria, checked each ten-minute roster refresh: present at least 30
-  minutes; at least 3 messages the bot judged clean, over at least 2 distinct
-  minutes; no flagged message or standing warning; not banned on either list;
-  not in the durable abuse record; room below 90% of `max_members`; at most
-  `max_per_hour` sponsorships. Any error reading state, the ban list or the
-  room means no sponsorship.
+- When it checks: a couple of seconds after a message is judged clean, if that
+  judgment leaves its author meeting the criteria on the bot's own records, and
+  again at each ten-minute roster refresh. So a newcomer is sponsored as soon
+  as the message that completes their record is judged. The check after a
+  judgment reads only the bot's own records first, with no model call and no
+  riverctl call; the room is read only when the member qualifies on them. A
+  sweep started this way also runs the inviter alert and prunes old judgments,
+  as the refresh's sweep does. Only in enforce mode: in shadow mode the
+  refresh alone audits. A member that sweep did not sponsor (the room is at
+  the cap, say) is next checked at the refresh. So is a newcomer whose
+  messages qualify before `min_present_minutes` has passed, unless they post
+  another clean message after it has.
+- Criteria: present at least 30 minutes (`min_present_minutes`), where present
+  means the time since the bot first saw a message from that key; at least 3
+  messages the bot judged clean, over at least 2 distinct minutes; no flagged
+  message or standing warning; not banned on either list; not in the durable
+  abuse record; room below 90% of `max_members`; at most `max_per_hour`
+  sponsorships. Any error reading state, the ban list or the room means no
+  sponsorship. `min_present_minutes = 0` is allowed, but it removes the window
+  in which a member can report a newcomer before the newcomer is sponsored.
 - The abuse record is every full key the bot has banned (on any list, never
   expiring, so a ban that falls off the room's 16-entry list still counts) and
   every key it formally warned (for `warning_expiry_days`).

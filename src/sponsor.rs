@@ -117,7 +117,11 @@ pub fn evaluate(config: &SponsorConfig, facts: &Facts<'_>) -> Result<Evidence, R
         return Err(Refusal::UnjudgedMessage);
     }
     let first_seen = facts.first_seen.ok_or(Refusal::NoFirstSeen)?;
-    let present = facts.now - first_seen;
+    // Clamped at zero. `first_seen` is the bot's own observation time
+    // (`first_observed_at`), not the author's claimed time, so it is ahead of
+    // `now` only if the host clock stepped back; that must not refuse a member
+    // under `min_present_minutes = 0`.
+    let present = (facts.now - first_seen).max(Duration::zero());
     if present < Duration::minutes(config.min_present_minutes as i64) {
         return Err(Refusal::NotPresentLongEnough);
     }
@@ -447,6 +451,66 @@ fn has_pending_judgment(
     Ok(false)
 }
 
+/// Evaluate one candidate from LOCAL state only: the judgments recorded for
+/// their key, the abuse record, sponsorship and warning records. Makes no
+/// riverctl and no model call. `currently_banned` is the one fact read from the
+/// room; the sweep passes the ban list it read, and the triggered pre-check
+/// passes `false` (the sweep then reads the list before anything is signed).
+pub fn evaluate_candidate(
+    state: &ModerationState,
+    sponsor: &SponsorConfig,
+    room_owner: &str,
+    member_id: &str,
+    key: &str,
+    now: DateTime<Utc>,
+    currently_banned: bool,
+) -> Result<std::result::Result<Evidence, Refusal>> {
+    // Evidence is this KEY's own: a row carries the key that signed the
+    // message. A key that later took a departed newcomer's label
+    // inherits none of their judgments. A row without a key (written
+    // before keys were reported) can still BLOCK (a flag, a pending
+    // message) but never counts as clean.
+    let all: Vec<JudgmentRecord> = state
+        .judgments_of(room_owner, member_id)?
+        .into_iter()
+        .filter(|j| match j.author_key.as_deref() {
+            Some(k) => k == key,
+            None => !j.clean || j.pending,
+        })
+        .collect();
+    let mut judgments = Vec::new();
+    for j in &all {
+        // A deleted message drops out of the CLEAN count only. A
+        // flag stays whatever happens to the message, and an
+        // unreadable deletion status refuses the candidate.
+        if j.clean && state.message_is_deleted(room_owner, &j.message_id)? {
+            continue;
+        }
+        judgments.push(j.clone());
+    }
+    // First seen: this key's own earliest message.
+    let first_seen = all
+        .iter()
+        .filter(|j| j.author_key.as_deref() == Some(key))
+        .map(|j| j.message_at)
+        .min();
+    let facts = Facts {
+        now,
+        first_seen,
+        judgments: &judgments,
+        currently_banned,
+        abuse: abuse_record(state, sponsor, room_owner, member_id, key, now)?,
+        already_sponsored: state.sponsored_key(room_owner, key)?.is_some(),
+        active_warning: state
+            .latest_active_warning(room_owner, member_id, now, |_| true)?
+            .is_some(),
+        unjudged_message: has_unjudged_message(state, room_owner, member_id, &all)?
+            || has_pending_judgment(state, room_owner, &all)?,
+        action_in_flight: state.member_has_action_in_flight(room_owner, member_id, Some(key))?,
+    };
+    Ok(evaluate(sponsor, &facts))
+}
+
 /// Build the sponsor at startup. Sponsorship stays enabled only if the sponsor
 /// key is verified (not the owner's, and the configured member) and the audit
 /// log opens; otherwise it is DISABLED for this run with an alarm and the
@@ -489,8 +553,137 @@ pub async fn init(config: &mut Config) -> Sponsor {
     }
 }
 
+/// A request for a sponsor sweep, made when a message is judged clean so a
+/// newcomer who has met the criteria is sponsored within seconds rather than
+/// at the next ten-minute roster refresh.
+///
+/// `fire` never blocks and never awaits: it is called from message processing.
+/// Requests coalesce. Any number made while no sweep is waiting become ONE
+/// stored permit plus the set of members they named, so a burst of judgments
+/// is answered by one check (see `worth_a_sweep`) and at most one sweep. The
+/// sweep itself is the same `Sponsor::sweep` the refresh loop runs, with all of
+/// its checks.
+#[derive(Clone, Default)]
+pub struct SweepTrigger(std::sync::Arc<TriggerInner>);
+
+#[derive(Default)]
+struct TriggerInner {
+    notify: tokio::sync::Notify,
+    /// `(member_id, key)` named by requests not yet answered.
+    candidates: Mutex<HashSet<(String, String)>>,
+    /// Requests answered, for tests that wait on one.
+    handled: std::sync::atomic::AtomicU64,
+    /// Wake-ups of the waiting loop.
+    woken: std::sync::atomic::AtomicU64,
+}
+
+/// At most this many members wait on one trigger. Past it a request still
+/// wakes the loop but is not checked by name; the periodic sweep covers it.
+const MAX_TRIGGER_CANDIDATES: usize = 1024;
+
+impl SweepTrigger {
+    /// Ask for a sweep on behalf of the member whose message was judged clean.
+    /// Synchronous: a short uncontended `std` lock and `Notify::notify_one`,
+    /// which stores at most one permit and returns at once.
+    pub fn fire(&self, member_id: &str, key: &str) {
+        if let Ok(mut candidates) = self.0.candidates.lock() {
+            if candidates.len() < MAX_TRIGGER_CANDIDATES {
+                candidates.insert((member_id.to_owned(), key.to_owned()));
+            }
+        }
+        self.0.notify.notify_one();
+    }
+
+    /// Wait for the next request.
+    pub async fn wait(&self) {
+        self.0.notify.notified().await;
+        self.0
+            .woken
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Times `wait` has returned, for tests that act while the loop settles.
+    pub fn woken(&self) -> u64 {
+        self.0.woken.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Take every request made so far: consume a stored permit, if any, and
+    /// return the members named. Folds requests made during the settle delay
+    /// into the check about to run.
+    pub fn take(&self) -> Vec<(String, String)> {
+        let notified = self.0.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        match self.0.candidates.lock() {
+            Ok(mut candidates) => candidates.drain().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Record that a request was answered (checked, and swept or not).
+    pub fn mark_handled(&self) {
+        self.0
+            .handled
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Requests answered so far.
+    pub fn handled(&self) -> u64 {
+        self.0.handled.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// Whether a triggered request is worth a sweep, from LOCAL state only: no
+/// riverctl call and no model call. True when sponsorship is enabled, the hourly
+/// cap has room, and one of the named members has had no sponsorship attempt in
+/// the last hour and passes `evaluate_candidate` (the sweep's own evaluation:
+/// clean-message count and spread, no flag, warning or abuse record, not
+/// already sponsored) on what is recorded for their key, with the ban list not
+/// yet read, and only when the sweep would act (enforce mode). Called before a
+/// request is made and again before the sweep. Any error is false. This can only hold a sweep back: the sweep
+/// that follows reads the room and repeats every check before anything is
+/// signed. It keeps the sweep's order (cheap local checks before any riverctl
+/// call), so a request for someone who does not yet qualify costs nothing.
+pub fn worth_a_sweep(
+    config: &Config,
+    state: &ModerationState,
+    candidates: &[(String, String)],
+    now: DateTime<Utc>,
+) -> bool {
+    let sponsor = &config.sponsor;
+    let room_owner = &config.room.owner_verifying_key;
+    // Not when the sweep would only audit (shadow mode, or a service not in
+    // enforce mode): such a sweep records nothing that would stop the next
+    // request, so a chatty member would cause sweep after sweep. The periodic
+    // sweep still audits them.
+    if !sponsor.enabled || !Sponsor::enforcing(config) || candidates.is_empty() {
+        return false;
+    }
+    match state.sponsorships_in_last_hour(room_owner, now) {
+        Ok(used) if used < sponsor.max_per_hour => {}
+        Ok(_) => return false,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "could not read the hourly sponsorship count");
+            return false;
+        }
+    }
+    candidates.iter().any(|(member_id, key)| {
+        Some(member_id.as_str()) != sponsor.member_id.as_deref()
+            && !config.room.protected_member_ids.contains(member_id)
+            && !config.room.service_member_ids.contains(member_id)
+            && matches!(
+                state.sponsor_attempted_within_hour(room_owner, key, now),
+                Ok(false)
+            )
+            && matches!(
+                evaluate_candidate(state, sponsor, room_owner, member_id, key, now, false),
+                Ok(Ok(_))
+            )
+    })
+}
+
 /// Process-lifetime sponsorship state: the audit log and what has been logged
-/// already so a ten-minute sweep does not repeat itself.
+/// already so a repeated sweep does not log it again.
 pub struct Sponsor {
     audit: Option<SponsorAuditLog>,
     /// The sponsor identity's full key (verified at startup). Without it, no
@@ -501,6 +694,13 @@ pub struct Sponsor {
     last_full_warning: Mutex<Option<DateTime<Utc>>>,
     consecutive_failures: std::sync::atomic::AtomicU32,
     rotation: std::sync::atomic::AtomicUsize,
+    /// Held for the whole of a sweep, so the periodic sweep and one triggered
+    /// by a judgment never run at the same time.
+    sweep_lock: tokio::sync::Mutex<()>,
+    /// Sweeps begun (waiting for the lock or running), for tests.
+    sweeps_started: std::sync::atomic::AtomicU64,
+    /// Sweeps finished, for the logs and for tests that wait on a sweep.
+    sweeps_completed: std::sync::atomic::AtomicU64,
 }
 
 impl Sponsor {
@@ -513,7 +713,29 @@ impl Sponsor {
             last_full_warning: Mutex::default(),
             consecutive_failures: Default::default(),
             rotation: Default::default(),
+            sweep_lock: tokio::sync::Mutex::new(()),
+            sweeps_started: Default::default(),
+            sweeps_completed: Default::default(),
         }
+    }
+
+    /// How many sweeps have begun in this process (including one waiting for
+    /// the lock).
+    pub fn sweeps_started(&self) -> u64 {
+        self.sweeps_started
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Hold the sweep lock, as a sweep in progress does.
+    #[cfg(test)]
+    pub(crate) async fn hold_sweep_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sweep_lock.lock().await
+    }
+
+    /// How many sweeps have finished in this process.
+    pub fn sweeps_completed(&self) -> u64 {
+        self.sweeps_completed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// One pass. Sponsorship runs only when enabled; the inviter alert runs
@@ -524,6 +746,24 @@ impl Sponsor {
     /// a fresh read fails. Sponsorship reads its own fresh roster, so a member
     /// mid-ban is not judged on a roster minutes old.
     pub async fn sweep(
+        &self,
+        config: &Config,
+        state: &ModerationState,
+        members: &MemberRegistry,
+        roster_hint: &RoomRoster,
+    ) {
+        // One sweep at a time: the periodic sweep and a triggered one wait for
+        // each other rather than reading the same evidence side by side.
+        self.sweeps_started
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let _serialized = self.sweep_lock.lock().await;
+        self.sweep_serialized(config, state, members, roster_hint)
+            .await;
+        self.sweeps_completed
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    async fn sweep_serialized(
         &self,
         config: &Config,
         state: &ModerationState,
@@ -714,56 +954,15 @@ impl Sponsor {
             if slots == 0 {
                 break;
             }
-            let evaluated = (|| -> Result<std::result::Result<Evidence, Refusal>> {
-                // Evidence is this KEY's own: a row carries the key that signed the
-                // message. A key that later took a departed newcomer's label
-                // inherits none of their judgments. A row without a key (written
-                // before keys were reported) can still BLOCK (a flag, a pending
-                // message) but never counts as clean.
-                let all: Vec<JudgmentRecord> = state
-                    .judgments_of(room_owner, member_id)?
-                    .into_iter()
-                    .filter(|j| match j.author_key.as_deref() {
-                        Some(k) => k == key.as_str(),
-                        None => !j.clean || j.pending,
-                    })
-                    .collect();
-                let mut judgments = Vec::new();
-                for j in &all {
-                    // A deleted message drops out of the CLEAN count only. A
-                    // flag stays whatever happens to the message, and an
-                    // unreadable deletion status refuses the candidate.
-                    if j.clean && state.message_is_deleted(room_owner, &j.message_id)? {
-                        continue;
-                    }
-                    judgments.push(j.clone());
-                }
-                // First seen: this key's own earliest message.
-                let first_seen = all
-                    .iter()
-                    .filter(|j| j.author_key.as_deref() == Some(key.as_str()))
-                    .map(|j| j.message_at)
-                    .min();
-                let facts = Facts {
-                    now,
-                    first_seen,
-                    judgments: &judgments,
-                    currently_banned: banned.contains(member_id),
-                    abuse: abuse_record(state, sponsor, room_owner, member_id, key, now)?,
-                    already_sponsored: state.sponsored_key(room_owner, key)?.is_some(),
-                    active_warning: state
-                        .latest_active_warning(room_owner, member_id, now, |_| true)?
-                        .is_some(),
-                    unjudged_message: has_unjudged_message(state, room_owner, member_id, &all)?
-                        || has_pending_judgment(state, room_owner, &all)?,
-                    action_in_flight: state.member_has_action_in_flight(
-                        room_owner,
-                        member_id,
-                        Some(key),
-                    )?,
-                };
-                Ok(evaluate(sponsor, &facts))
-            })();
+            let evaluated = evaluate_candidate(
+                state,
+                sponsor,
+                room_owner,
+                member_id,
+                key,
+                now,
+                banned.contains(member_id),
+            );
             let evidence = match evaluated {
                 Err(error) => {
                     tracing::error!(
@@ -1105,6 +1304,26 @@ mod tests {
             unjudged_message: false,
             action_in_flight: false,
         }
+    }
+
+    /// A first message dated ahead of the clock counts as present now, not as
+    /// negative presence: with `min_present_minutes = 0` it passes.
+    #[test]
+    fn a_future_first_message_is_present_now_not_negatively() {
+        let judgments = good_judgments();
+        let mut f = facts(&judgments);
+        f.first_seen = Some(Utc::now() + Duration::minutes(5));
+        let cfg = SponsorConfig {
+            min_present_minutes: 0,
+            ..SponsorConfig::default()
+        };
+        let evidence = evaluate(&cfg, &f).expect("present, with no minimum");
+        assert_eq!(evidence.present_minutes, 0);
+        assert_eq!(
+            evaluate(&SponsorConfig::default(), &f).unwrap_err(),
+            Refusal::NotPresentLongEnough,
+            "a positive minimum still applies"
+        );
     }
 
     #[test]
@@ -1552,6 +1771,64 @@ esac
         // And it is not repeated.
         rig.sweep().await;
         assert_eq!(rig.calls("member sponsor").len(), 1);
+    }
+
+    /// The periodic sweep and a triggered one never run at once: a sweep
+    /// waits for the lock, and the two together sponsor a member once.
+    #[tokio::test]
+    async fn sweeps_are_serialized_and_two_at_once_sponsor_once() {
+        let rig = Rig::new();
+        rig.set_members(&["NEWC0001"]);
+        rig.earn("NEWC0001");
+        let held = rig.sponsor.sweep_lock.lock().await;
+        let both = async { tokio::join!(rig.sweep(), rig.sweep()) };
+        tokio::pin!(both);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut both)
+                .await
+                .is_err(),
+            "no sweep runs while another holds the lock"
+        );
+        assert_eq!(rig.sponsor.sweeps_completed(), 0);
+        assert!(
+            rig.calls("member list").is_empty(),
+            "nothing was read either"
+        );
+        drop(held);
+        both.await;
+        assert_eq!(rig.sponsor.sweeps_completed(), 2);
+        assert_eq!(rig.calls("member sponsor").len(), 1);
+    }
+
+    /// Requests coalesce: any number of them leave one to take.
+    #[tokio::test]
+    async fn sweep_requests_coalesce_into_one() {
+        let trigger = SweepTrigger::default();
+        assert!(trigger.take().is_empty(), "nothing asked yet");
+        for n in 0..100 {
+            trigger.fire(&format!("M{}", n % 2), &format!("KEYM{}", n % 2));
+        }
+        let mut taken = trigger.take();
+        taken.sort();
+        assert_eq!(
+            taken,
+            vec![
+                ("M0".to_owned(), "KEYM0".to_owned()),
+                ("M1".to_owned(), "KEYM1".to_owned())
+            ],
+            "a hundred requests are one check of the two members named"
+        );
+        assert!(trigger.take().is_empty());
+        // The permit was consumed with them: nothing is left to wake a waiter.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), trigger.wait())
+                .await
+                .is_err()
+        );
+        trigger.fire("M0", "KEYM0");
+        tokio::time::timeout(std::time::Duration::from_secs(1), trigger.wait())
+            .await
+            .expect("a stored request wakes the waiter");
     }
 
     #[tokio::test]
