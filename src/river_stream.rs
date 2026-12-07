@@ -163,12 +163,27 @@ pub const MIN_EVENTS_RIVERCTL: (u64, u64, u64) = (0, 2, 34);
 /// nobody is looking, and an older riverctl rejects the flag outright, so the
 /// reader would exit on every connect. Failing at startup puts the problem in
 /// front of whoever installed the binary, at the moment they installed it.
+///
+/// Only a version READ as too old fails (with a `RoomEventsUnsupported`
+/// alarm). A version that cannot be read is not evidence either way: it is
+/// logged and the reader goes ahead, and a riverctl that really lacks the flag
+/// then fails on its own at connect.
 pub async fn ensure_stream_events_supported(config: &RiverConfig) -> Result<()> {
-    let version = crate::river_action::riverctl_version(config)
-        .await
-        .context("cannot read the riverctl version to check for `message stream --events`")?;
-    anyhow::ensure!(
-        version >= MIN_EVENTS_RIVERCTL,
+    let version = match crate::river_action::riverctl_version(config).await {
+        Ok(version) => version,
+        Err(error) => {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not read the riverctl version to check for `message stream --events`; \
+                 going ahead"
+            );
+            return Ok(());
+        }
+    };
+    if version >= MIN_EVENTS_RIVERCTL {
+        return Ok(());
+    }
+    let message = format!(
         "riverctl {}.{}.{} at {} is too old: room events (`message stream --events`) need \
          riverctl {}.{}.{} or later. Install it before this moderator; there is no \
          polling fallback.",
@@ -180,7 +195,11 @@ pub async fn ensure_stream_events_supported(config: &RiverConfig) -> Result<()> 
         MIN_EVENTS_RIVERCTL.1,
         MIN_EVENTS_RIVERCTL.2,
     );
-    Ok(())
+    crate::alarm::record(
+        crate::alarm::AlarmKind::RoomEventsUnsupported,
+        &format!("{message} The moderator is stopping."),
+    );
+    anyhow::bail!(message)
 }
 
 #[derive(Debug, Deserialize)]
@@ -421,7 +440,21 @@ pub struct SkippedEvent {
     /// they are restricted to a short run of harmless characters.
     pub message_id: Option<String>,
     pub author: Option<String>,
+    /// The line names a room-change type (`member_added`, `ban_added`, ...).
+    /// Losing one leaves the roster kept from these events wrong, so the
+    /// reader asks for a resync instead of carrying on as if nothing happened.
+    pub room_change: bool,
 }
+
+/// The `type`s that are room changes, as riverctl names them.
+const ROOM_CHANGE_TYPES: [&str; 6] = [
+    "member_added",
+    "member_removed",
+    "ban_added",
+    "ban_removed",
+    "nickname_changed",
+    "config_changed",
+];
 
 /// The longest error text logged for a skipped event; a parse error can echo
 /// the content.
@@ -437,6 +470,8 @@ impl SkippedEvent {
             reason: reason.chars().take(SKIPPED_REASON_CHARS).collect(),
             message_id: sniff_field(prefix, "message_id"),
             author: sniff_field(prefix, "author"),
+            room_change: sniff_field(prefix, "type")
+                .is_some_and(|kind| ROOM_CHANGE_TYPES.contains(&kind.as_str())),
         }
     }
 }
@@ -473,6 +508,13 @@ impl std::error::Error for SkippedEvent {}
 /// one bad event, which is skipped).
 pub fn is_reader_failure(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SkippedEvent>().is_none()
+}
+
+/// Whether a skipped event was a room change (see `SkippedEvent::room_change`).
+pub fn skipped_room_change(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<SkippedEvent>()
+        .is_some_and(|skipped| skipped.room_change)
 }
 
 pub async fn read_event<R: AsyncBufRead + Unpin>(
@@ -774,23 +816,53 @@ mod tests {
             std::fs::write(&path, format!("#!/bin/sh\necho 'river {version}'\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             config.riverctl_path = path;
-            let mut result = ensure_stream_events_supported(&config).await;
             // A just-written script can fail to exec with ETXTBSY while another
-            // test's fork still holds its descriptor; that is not the answer.
-            for _ in 0..50 {
-                match &result {
-                    Err(e) if format!("{e:#}").contains("busy") => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                        result = ensure_stream_events_supported(&config).await;
-                    }
-                    _ => break,
+            // test's fork still holds its descriptor. The check lets an
+            // unreadable version through, so wait until it reads.
+            for _ in 0..100 {
+                if crate::river_action::riverctl_version(&config).await.is_ok() {
+                    break;
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
+            let result = ensure_stream_events_supported(&config).await;
             assert_eq!(result.is_ok(), ok, "{version}: {result:?}");
             if let Err(error) = result {
                 assert!(format!("{error:#}").contains("0.2.34"), "{error:#}");
             }
         }
+    }
+
+    /// A version that cannot be read is not proof of an old riverctl: the
+    /// check lets it through (the stream then fails on its own if it must).
+    #[tokio::test]
+    async fn the_events_check_lets_an_unreadable_version_through() {
+        let mut config = crate::config::Config::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/config.example.toml"
+        )))
+        .unwrap()
+        .river;
+        config.riverctl_path = std::path::PathBuf::from("/nonexistent/riverctl");
+        assert!(ensure_stream_events_supported(&config).await.is_ok());
+    }
+
+    /// A room change that cannot be read is marked, so the reader resyncs
+    /// rather than carrying on with a roster that missed it. A message that
+    /// cannot be read is not.
+    #[tokio::test]
+    async fn a_skipped_room_change_is_marked_for_a_resync() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(br#"{"type":"member_removed","room":"O","member":"B"}"#);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(br#"{"type":"message","message_id":"m1"}"#);
+        bytes.push(b'\n');
+        let mut reader = BufReader::new(&bytes[..]);
+        let change = read_event(&mut reader, 1024).await.unwrap_err();
+        assert!(!is_reader_failure(&change));
+        assert!(skipped_room_change(&change));
+        let message = read_event(&mut reader, 1024).await.unwrap_err();
+        assert!(!skipped_room_change(&message));
     }
 
     #[test]

@@ -699,6 +699,22 @@ pub fn qualifies_locally(
     })
 }
 
+/// The sponsored key is still listed as a provisional member under the
+/// record's label: the sponsorship did not take effect. One test for
+/// `Sponsor::reconcile` and `Sponsor::reconcile_due`, so the re-check never
+/// sweeps for a record the sweep would not act on.
+fn sponsorship_not_applied(record: &SponsoredRecord, roster: &RoomRoster) -> bool {
+    let Some(key) = record.verifying_key.as_deref() else {
+        return false;
+    };
+    roster.provisional_ids.contains(&record.member_id)
+        && roster
+            .verifying_keys
+            .get(&record.member_id)
+            .map(String::as_str)
+            == Some(key)
+}
+
 /// Process-lifetime sponsorship state: the audit log and what has been logged
 /// already so a repeated sweep does not log it again.
 pub struct Sponsor {
@@ -758,26 +774,26 @@ impl Sponsor {
             .unwrap_or(true)
     }
 
-    /// Whether a recorded sponsorship is due to be reconciled: an hour old and
-    /// its key still listed as provisional in `roster`. The sweep's
-    /// `reconcile` then reads a fresh roster and alarms if it did not apply.
-    /// Local only: reads the bot's records and the roster it is given.
+    /// Whether a sweep would reconcile a recorded sponsorship now: sponsorship
+    /// is enabled (only then does a sweep reconcile) and a record is an hour
+    /// old and still provisional in `roster`, by the same test `reconcile`
+    /// applies. Local only: reads the bot's records and the roster it is given.
     pub fn reconcile_due(
         config: &Config,
         state: &ModerationState,
         roster: &RoomRoster,
         now: DateTime<Utc>,
     ) -> bool {
+        if !config.sponsor.enabled {
+            return false;
+        }
         let room_owner = &config.room.owner_verifying_key;
         let Ok(records) = state.sponsored_keys_of_room(room_owner) else {
             return false;
         };
         records.iter().any(|record| {
             now - record.sponsored_at >= Duration::hours(1)
-                && record
-                    .verifying_key
-                    .as_deref()
-                    .is_some_and(|key| roster.provisional_keys.contains(key))
+                && sponsorship_not_applied(record, roster)
         })
     }
 
@@ -874,13 +890,9 @@ impl Sponsor {
             let Some(key) = record.verifying_key.as_deref() else {
                 continue;
             };
-            let still_provisional = roster.provisional_ids.contains(&record.member_id)
-                && roster
-                    .verifying_keys
-                    .get(&record.member_id)
-                    .map(String::as_str)
-                    == Some(key);
-            if !still_provisional || now - record.sponsored_at < Duration::hours(1) {
+            if !sponsorship_not_applied(&record, roster)
+                || now - record.sponsored_at < Duration::hours(1)
+            {
                 continue;
             }
             let detail = format!(
@@ -1555,6 +1567,60 @@ mod tests {
         let all = state.judgments_of(OWNER, "NEWCOMER").unwrap();
         assert_eq!(all.len(), 1);
         assert!(!all[0].clean);
+    }
+
+    /// The re-check asks for a reconcile sweep only when a sweep would
+    /// reconcile: sponsorship on, the record an hour old, and its key still
+    /// provisional under the record's label by the test `reconcile` applies.
+    #[test]
+    fn reconcile_due_matches_what_reconcile_acts_on() {
+        let (_dir, state) = open_state();
+        let mut config = Config::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/config.example.toml"
+        )))
+        .unwrap();
+        config.room.owner_verifying_key = OWNER.into();
+        config.sponsor.enabled = true;
+        let at = Utc::now() - Duration::minutes(90);
+        let record = SponsoredRecord {
+            room_owner: OWNER.into(),
+            member_id: "NEWCOMER".into(),
+            verifying_key: Some("KEYNEWCOMER".into()),
+            sponsor_member_id: "SPONSOR1".into(),
+            sponsor_verifying_key: Some("KEYSPONSOR1".into()),
+            sponsored_at: at,
+            decision_id: "d".into(),
+        };
+        assert_eq!(
+            state.claim_sponsorship(&record, at, 10).unwrap(),
+            SponsorClaim::Claimed
+        );
+        let mut roster = RoomRoster::default();
+        roster.provisional_ids.insert("NEWCOMER".into());
+        roster.provisional_keys.insert("KEYNEWCOMER".into());
+        roster
+            .verifying_keys
+            .insert("NEWCOMER".into(), "KEYNEWCOMER".into());
+        let now = Utc::now();
+        assert!(Sponsor::reconcile_due(&config, &state, &roster, now));
+        assert!(!Sponsor::reconcile_due(
+            &config,
+            &state,
+            &roster,
+            at + Duration::minutes(59)
+        ));
+        // The label is held by a full member too (a ground collision): the
+        // sweep would not reconcile it, so the re-check does not ask.
+        let mut collided = roster.clone();
+        collided.provisional_ids.remove("NEWCOMER");
+        collided
+            .verifying_keys
+            .insert("NEWCOMER".into(), "KEYFULLMEMBER".into());
+        assert!(!Sponsor::reconcile_due(&config, &state, &collided, now));
+        // Sponsorship off: no sweep reconciles anything.
+        config.sponsor.enabled = false;
+        assert!(!Sponsor::reconcile_due(&config, &state, &roster, now));
     }
 
     #[test]

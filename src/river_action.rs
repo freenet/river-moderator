@@ -491,16 +491,22 @@ pub async fn fetch_roster(config: &RiverConfig, room_owner: &str) -> Result<Room
 
 /// The member list as `member list` printed it, kept row by row so room events
 /// can be applied to it (`RosterSnapshot::apply`) and the `RoomRoster` derived
-/// again exactly as a fresh read would derive it.
+/// again as a fresh read would derive it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RosterSnapshot {
     rows: Vec<ListedMember>,
+    /// Invited members who joined with no nickname record. `member list` lists
+    /// an invited member only once their nickname record exists (river#304:
+    /// it can arrive in a later update), so these are held back until a
+    /// `nickname_changed` for their key, and then listed.
+    unlisted: Vec<ListedMember>,
 }
 
 /// What applying one room event changed in a `RosterSnapshot`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RosterApplied {
-    /// A row was added, removed or had its nickname or class changed.
+    /// A row was added, removed or had its nickname, class or deputy
+    /// grants changed.
     pub changed: bool,
 }
 
@@ -509,7 +515,10 @@ impl RosterSnapshot {
     pub fn from_member_list(json: &[u8]) -> Result<Self> {
         let rows: Vec<ListedMember> =
             serde_json::from_slice(json).context("invalid River member list response")?;
-        Ok(Self { rows })
+        Ok(Self {
+            rows,
+            unlisted: Vec::new(),
+        })
     }
 
     pub fn roster(&self) -> RoomRoster {
@@ -519,10 +528,13 @@ impl RosterSnapshot {
     /// Apply one room event, as `member list` would show it after the change.
     ///
     /// Rows are matched by full key, never by the 40-bit label. What an event
-    /// does not carry is kept from the existing row: deputy grants
-    /// (`deputized_by`) are not reported by any stream event, so they change only
-    /// on the next full read. Ban and configuration events change no row: a ban
-    /// that removes someone also produces `member_removed`.
+    /// does not carry is kept from the existing row. No stream event reports
+    /// deputy grants, so `deputized_by` changes in one direction only: a
+    /// member who leaves is struck from every row's `deputized_by`, so a grant
+    /// they made stops counting at once (the safe direction: a grant River
+    /// still honours comes back at the next full read). A grant MADE is seen
+    /// only at the next full read. Ban and configuration events change no row:
+    /// a ban that removes someone also produces `member_removed`.
     pub fn apply(&mut self, change: &crate::river_stream::RoomChange) -> RosterApplied {
         use crate::river_stream::{JoinMethod, RoomChange};
         let before = self.rows.clone();
@@ -539,9 +551,10 @@ impl RosterSnapshot {
             } => {
                 let key = member_verifying_key.as_str();
                 // A sponsored member was provisional and is now a full member:
-                // the provisional row goes. Any other join replaces a row of
+                // every row of the key goes. Any other join replaces the row of
                 // the same key and class (a replay after a reconnect).
-                let provisional = *provisional && *how != JoinMethod::Sponsored;
+                let sponsored = *how == JoinMethod::Sponsored;
+                let provisional = *provisional && !sponsored;
                 let existing = self
                     .rows
                     .iter()
@@ -549,42 +562,61 @@ impl RosterSnapshot {
                     .cloned();
                 self.rows.retain(|row| {
                     row.verifying_key.as_deref() != Some(key)
-                        || (row.provisional != provisional
-                            && !(*how == JoinMethod::Sponsored && row.provisional))
+                        || (!sponsored && row.provisional != provisional)
                 });
+                self.unlisted
+                    .retain(|row| row.verifying_key.as_deref() != Some(key));
                 let kept_nickname = existing.as_ref().map(|row| row.nickname.clone());
                 let kept_deputies = existing
                     .as_ref()
                     .filter(|row| row.provisional == provisional)
                     .map(|row| row.deputized_by.clone())
                     .unwrap_or_default();
-                self.rows.push(ListedMember {
+                let row = ListedMember {
                     member_id: member.clone(),
-                    nickname: nickname.clone().or(kept_nickname).unwrap_or_default(),
+                    nickname: nickname
+                        .clone()
+                        .or(kept_nickname.clone())
+                        .unwrap_or_default(),
                     deputized_by: kept_deputies,
                     provisional,
                     verifying_key: Some(member_verifying_key.clone()),
-                    invited_by: if provisional {
-                        None
-                    } else {
-                        invited_by.clone()
-                    },
-                    invited_by_verifying_key: if provisional {
-                        None
-                    } else {
-                        invited_by_verifying_key.clone()
-                    },
-                });
+                    invited_by: (!provisional).then(|| invited_by.clone()).flatten(),
+                    invited_by_verifying_key: (!provisional)
+                        .then(|| invited_by_verifying_key.clone())
+                        .flatten(),
+                };
+                // An invited member with no nickname record is not in
+                // `member list` yet. A provisional member is listed either way.
+                if !provisional && nickname.is_none() && kept_nickname.is_none() {
+                    self.unlisted.push(row);
+                } else {
+                    self.rows.push(row);
+                }
             }
             RoomChange::MemberRemoved {
+                member,
                 member_verifying_key,
                 provisional,
                 ..
             } => {
+                let key = member_verifying_key.as_str();
                 self.rows.retain(|row| {
-                    row.verifying_key.as_deref() != Some(member_verifying_key.as_str())
-                        || row.provisional != *provisional
+                    row.verifying_key.as_deref() != Some(key) || row.provisional != *provisional
                 });
+                self.unlisted
+                    .retain(|row| row.verifying_key.as_deref() != Some(key));
+                // Still listed under another row of the same key (a provisional
+                // row of a full member): their grants stand.
+                let still_listed = self
+                    .rows
+                    .iter()
+                    .any(|row| row.verifying_key.as_deref() == Some(key) && !row.provisional);
+                if !still_listed && !*provisional {
+                    for row in &mut self.rows {
+                        row.deputized_by.retain(|deputizer| deputizer != member);
+                    }
+                }
             }
             RoomChange::NicknameChanged {
                 member_verifying_key: Some(key),
@@ -595,6 +627,16 @@ impl RosterSnapshot {
                     if row.verifying_key.as_deref() == Some(key.as_str()) {
                         row.nickname = nickname.clone();
                     }
+                }
+                // The nickname record arrived: the member is now listed.
+                if let Some(index) = self
+                    .unlisted
+                    .iter()
+                    .position(|row| row.verifying_key.as_deref() == Some(key.as_str()))
+                {
+                    let mut row = self.unlisted.remove(index);
+                    row.nickname = nickname.clone();
+                    self.rows.push(row);
                 }
             }
             // No key: the label alone could name another member. Left to the
@@ -2367,6 +2409,92 @@ mod tests {
             assert!(!roster.label_of_key.contains_key("KEYFULL"));
             assert!(!roster.nicknames.iter().any(|(id, _)| id == "FULLAAAA"));
             assert!(!roster.verifying_keys.contains_key("FULLAAAA"));
+        }
+
+        /// An invited member who joins with no nickname record is not in
+        /// `member list` until the record arrives (river#304), and is not in
+        /// the roster until then either. A provisional member is listed at
+        /// once.
+        #[test]
+        fn a_join_without_a_nickname_is_listed_when_its_nickname_arrives() {
+            let mut snapshot = listed();
+            assert!(!snapshot
+                .apply(&change(
+                    r#"{"type":"member_added","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","nickname":null,"how":"invited","provisional":false,"invited_by":"FULLAAAA","invited_by_verifying_key":"KEYFULL"}"#,
+                ))
+                .changed);
+            assert!(!snapshot.roster().label_of_key.contains_key("KEYQUIET"));
+            assert!(snapshot
+                .apply(&change(
+                    r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":null,"nickname":"Quiet"}"#,
+                ))
+                .changed);
+            let roster = snapshot.roster();
+            assert_eq!(
+                roster.label_of_key.get("KEYQUIET").map(String::as_str),
+                Some("QUIETAAA")
+            );
+            assert_eq!(
+                roster.invited_by_key.get("KEYQUIET").map(String::as_str),
+                Some("KEYFULL")
+            );
+            assert_eq!(
+                roster.nickname_of_key.get("KEYQUIET").map(String::as_str),
+                Some("Quiet")
+            );
+            // Removed before it was ever listed: nothing lingers.
+            let mut other = listed();
+            other.apply(&change(
+                r#"{"type":"member_added","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","nickname":null,"how":"invited","provisional":false,"invited_by":"FULLAAAA","invited_by_verifying_key":"KEYFULL"}"#,
+            ));
+            other.apply(&change(
+                r#"{"type":"member_removed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","nickname":null,"provisional":false,"reason":"pruned"}"#,
+            ));
+            other.apply(&change(
+                r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":null,"nickname":"Quiet"}"#,
+            ));
+            assert_eq!(other, listed());
+            // Provisional with no nickname: listed at once.
+            let mut pow = listed();
+            assert!(pow
+                .apply(&change(
+                    r#"{"type":"member_added","room":"O","member":"POWCCCCC","member_verifying_key":"KEYPOW","nickname":null,"how":"proof_of_work","provisional":true,"invited_by":null,"invited_by_verifying_key":null}"#,
+                ))
+                .changed);
+        }
+
+        /// A deputizer who leaves takes their grants with them at once (the
+        /// safe direction); no event reports a grant made, so one only
+        /// appears at the next full read.
+        #[test]
+        fn a_departed_deputizers_grants_stop_counting() {
+            let mut snapshot = RosterSnapshot::from_member_list(
+                br#"[
+                {"member_id":"ROGUEAAA","nickname":"Rogue","deputized_by":["OWNER001"],"provisional":false,"verifying_key":"KEYROGUE","invited_by":"OWNER001","invited_by_verifying_key":"KEYOWNER"},
+                {"member_id":"SOCKBBBB","nickname":"Sock","deputized_by":["ROGUEAAA"],"provisional":false,"verifying_key":"KEYSOCK","invited_by":"ROGUEAAA","invited_by_verifying_key":"KEYROGUE"},
+                {"member_id":"BOTHCCCC","nickname":"Both","deputized_by":["ROGUEAAA","OWNER001"],"provisional":false,"verifying_key":"KEYBOTH","invited_by":"OWNER001","invited_by_verifying_key":"KEYOWNER"}
+            ]"#,
+            )
+            .unwrap();
+            assert!(snapshot.roster().deputies.contains("SOCKBBBB"));
+            // A provisional row with the rogue's key leaving changes nothing.
+            assert!(!snapshot
+                .apply(&change(
+                    r#"{"type":"member_removed","room":"O","member":"ROGUEAAA","member_verifying_key":"KEYROGUE","nickname":null,"provisional":true,"reason":"pruned"}"#,
+                ))
+                .changed);
+            assert!(snapshot
+                .apply(&change(
+                    r#"{"type":"member_removed","room":"O","member":"ROGUEAAA","member_verifying_key":"KEYROGUE","nickname":"Rogue","provisional":false,"reason":"banned"}"#,
+                ))
+                .changed);
+            let roster = snapshot.roster();
+            assert!(!roster.deputies.contains("SOCKBBBB"));
+            assert!(!roster.deputy_keys.contains("KEYSOCK"));
+            assert!(
+                roster.deputies.contains("BOTHCCCC"),
+                "the owner's grant stands"
+            );
         }
 
         /// The same event twice (a replay across a reconnect) changes nothing

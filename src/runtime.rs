@@ -166,6 +166,8 @@ pub async fn run_moderator(config: Config) -> Result<()> {
             settle: ROOM_CHANGE_SETTLE,
             retry_min: RESYNC_RETRY_MIN,
             retry_max: RESYNC_RETRY_MAX,
+            confirm_after: RESYNC_CONFIRM_AFTER,
+            sweep_min_interval: SWEEP_MIN_INTERVAL,
         };
         tokio::spawn(async move { roster_task.run(roster_receiver, snapshot).await });
     }
@@ -814,26 +816,11 @@ async fn reader_loop(config: Arc<Config>, sender: mpsc::Sender<Queued>) {
         // riverctl can be replaced while the service runs. One that no longer
         // takes `--events` would exit on every connect and leave the roster
         // unmaintained, so stop: the restart fails at the startup check with
-        // the reason. A version that cannot be READ is not proof of either, so
-        // it is logged and the connect goes ahead.
-        match crate::river_stream::ensure_stream_events_supported(&config.river).await {
-            Ok(()) => {}
-            Err(error)
-                if crate::river_action::riverctl_version(&config.river)
-                    .await
-                    .is_ok() =>
-            {
-                tracing::error!(error = %format!("{error:#}"), "River reader stopped");
-                crate::alarm::record(
-                    crate::alarm::AlarmKind::RoomEventsUnsupported,
-                    &format!("{error:#}; the moderator is stopping"),
-                );
-                return;
-            }
-            Err(error) => tracing::warn!(
-                error = %format!("{error:#}"),
-                "could not confirm that riverctl streams room events; connecting anyway"
-            ),
+        // the reason.
+        if let Err(error) = crate::river_stream::ensure_stream_events_supported(&config.river).await
+        {
+            tracing::error!(error = %format!("{error:#}"), "River reader stopped");
+            return;
         }
         match spawn_reader(
             &config.river,
@@ -856,6 +843,21 @@ async fn reader_loop(config: Arc<Config>, sender: mpsc::Sender<Queued>) {
                     )
                     .await
                     {
+                        // A room change is never dropped: the roster is kept
+                        // from these, and one lost would leave it wrong until
+                        // the next reconnect. Waiting here only delays the
+                        // reader while the main loop drains, and room changes
+                        // are few.
+                        Ok(Ok(Some(event @ RoomEvent::Change(_)))) => {
+                            let queued = Queued::Event(Box::new(ReaderEvent {
+                                event,
+                                received_at: Utc::now(),
+                                reconnected_at,
+                            }));
+                            if sender.send(queued).await.is_err() {
+                                return;
+                            }
+                        }
                         Ok(Ok(Some(event))) => {
                             match sender.try_send(Queued::Event(Box::new(ReaderEvent {
                                 event,
@@ -893,6 +895,13 @@ async fn reader_loop(config: Arc<Config>, sender: mpsc::Sender<Queued>) {
                                 crate::alarm::AlarmKind::DroppedEvent,
                                 &format!("{error:#}; it went unmoderated"),
                             );
+                            // A room change that could not be read: the roster
+                            // is reloaded rather than left missing it.
+                            if crate::river_stream::skipped_room_change(&error)
+                                && sender.send(Queued::Resync).await.is_err()
+                            {
+                                return;
+                            }
                         }
                         Ok(Err(error)) => {
                             tracing::error!(
@@ -1003,6 +1012,10 @@ async fn sponsor_trigger_loop(
     let mut not_sponsored: std::collections::HashMap<String, DateTime<Utc>> = Default::default();
     let mut sweeps_seen = sponsor.sweeps_completed();
     let mut next_recheck = tokio::time::Instant::now() + recheck;
+    // A due reconcile asks for at most one sweep an hour: the sweep resolves
+    // it, and if it cannot (the room unreadable), it must not ask again at
+    // every re-check.
+    let mut last_reconcile: Option<DateTime<Utc>> = None;
     loop {
         let rechecking = tokio::select! {
             () = trigger.wait() => false,
@@ -1023,7 +1036,11 @@ async fn sponsor_trigger_loop(
                 .filter_map(|id| Some((id.clone(), listed.verifying_keys.get(id)?.clone())))
                 .collect();
             candidates.retain(|(_, key)| !not_sponsored.contains_key(key));
-            let reconcile = crate::sponsor::Sponsor::reconcile_due(&config, &state, &listed, now);
+            let reconcile = last_reconcile.is_none_or(|at| now - at >= NOT_SPONSORED_HOLD)
+                && crate::sponsor::Sponsor::reconcile_due(&config, &state, &listed, now);
+            if reconcile {
+                last_reconcile = Some(now);
+            }
             let run = reconcile
                 || if crate::sponsor::Sponsor::enforcing(&config) {
                     crate::sponsor::worth_a_sweep(&config, &state, &candidates, now)
@@ -1087,22 +1104,39 @@ fn sponsorable_key(
 
 /// How long a batch of room changes settles before it is acted on, so the
 /// events of one room update (a ban arrives as `ban_added` then
-/// `member_removed`) are handled together, and a reconnect's resync runs after
-/// the new stream has read its starting state.
+/// `member_removed`) are handled together, and a reconnect's resync usually
+/// runs after the new stream has read its starting state.
 const ROOM_CHANGE_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The first retry of a failed resync, doubling to `RESYNC_RETRY_MAX`.
 const RESYNC_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(30);
 const RESYNC_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// How long after a successful resync the roster is read once more.
+///
+/// The stream reports changes from the state it reads when it starts, and the
+/// resync reads the member list separately, a settle after the connect. Nothing
+/// says which read is later: on a slow node the stream's can be, and a change
+/// between the two is then in neither. A second read once the stream has long
+/// been running closes that window. It runs once per connect, never on a
+/// cycle, and does nothing when the roster is unchanged.
+const RESYNC_CONFIRM_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The least time between two sponsor sweeps the roster task starts. In a full
+/// public room every proof-of-work join prunes someone, so `member_removed`
+/// can arrive every few seconds; a sweep reads the room, so it must not follow
+/// each one. Requests in between fold into one sweep at the end of the wait.
+const SWEEP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What the roster task is given, in stream order.
 ///
-/// The channel is unbounded so the main loop never waits on it: it carries
-/// only room changes (members, bans, nicknames, configuration), which the
-/// bounded reader queue already limits, and the task applies each in memory.
+/// The channel is unbounded so the main loop never waits on it. It carries
+/// only room changes (members, bans, nicknames, configuration) and resyncs,
+/// at the rate the reader delivers them, and the task applies each in memory.
 #[derive(Debug)]
 enum RosterInput {
-    /// Reload the roster with `member list` (the reader (re)connected).
+    /// Reload the roster with `member list`: the reader (re)connected, or a
+    /// room change could not be read.
     Resync,
     Change(crate::river_stream::RoomChange),
 }
@@ -1118,6 +1152,8 @@ struct RosterWork {
     nicknames: Vec<NicknameReport>,
     /// Keys the room reported as removed, for the name registry.
     departed: Vec<String>,
+    /// Keys the room reported as added, which are not departed after all.
+    returned: Vec<String>,
     /// Read the ban list and retract replies to banned members.
     retract: bool,
     /// Re-ban recorded keys that are listed again, and clear records of keys
@@ -1145,12 +1181,11 @@ impl RosterWork {
         Self {
             resynced: true,
             publish: true,
-            nicknames: Vec::new(),
-            departed: Vec::new(),
             retract: true,
             reban: true,
             sweep: true,
             admission_changed: true,
+            ..Self::default()
         }
     }
 
@@ -1176,6 +1211,7 @@ impl RosterWork {
                 ..
             } => {
                 self.reban = true;
+                self.returned.push(member_verifying_key.clone());
                 if nickname.is_some() {
                     self.nicknames.push(NicknameReport {
                         member_id: member.clone(),
@@ -1223,15 +1259,37 @@ impl RosterWork {
     }
 }
 
+/// How a batch went, for the task's timers.
+#[derive(Debug, Default)]
+struct BatchOutcome {
+    work: RosterWork,
+    /// Whether the batch's last read succeeded, if it held one.
+    read: Option<bool>,
+    /// A resync (not a confirming read) succeeded: confirm it later.
+    confirm: bool,
+}
+
+/// The passes waiting to run, merged across batches (see `run_passes`).
+#[derive(Default)]
+struct PendingPasses {
+    retract: bool,
+    reban: bool,
+    sweep: bool,
+    /// The newest roster, which every pass reads.
+    roster: Option<RoomRoster>,
+}
+
 /// Keeps the shared roster from room events and runs the passes that depend
 /// on it, replacing the ten-minute `member list` poll.
 ///
-/// The roster is read in full only when the reader (re)connects (`Resync`),
-/// because the stream reports changes from its start and nothing about the
-/// room before it. Every change after that is applied to the rows of that read
-/// (`RosterSnapshot::apply`), and each settled batch runs only the passes its
-/// changes call for (`RosterWork::note`). Nothing here runs on a timer, except
-/// the retry of a resync that failed.
+/// The roster is read in full when the reader (re)connects (`Resync`, plus one
+/// confirming read `RESYNC_CONFIRM_AFTER` later), because the stream reports
+/// changes from its start and nothing about the room before it. Every change
+/// after that is applied to the rows of that read (`RosterSnapshot::apply`),
+/// and each settled batch asks only for the passes its changes call for
+/// (`RosterWork::note`), which one runner merges and runs (`run_passes`).
+/// Nothing here reads the room on a cycle: the only timers are the retry of a
+/// failed read and the one confirming read per connect.
 struct RosterEvents {
     config: Arc<Config>,
     roster: Arc<tokio::sync::RwLock<RoomRoster>>,
@@ -1242,6 +1300,14 @@ struct RosterEvents {
     /// First retry of a failed resync, doubling up to `retry_max`.
     retry_min: std::time::Duration,
     retry_max: std::time::Duration,
+    confirm_after: std::time::Duration,
+    sweep_min_interval: std::time::Duration,
+}
+
+/// A timer the roster task is waiting on.
+enum RosterTimer {
+    Retry,
+    Confirm,
 }
 
 impl RosterEvents {
@@ -1250,22 +1316,46 @@ impl RosterEvents {
         mut inputs: mpsc::UnboundedReceiver<RosterInput>,
         mut snapshot: crate::river_action::RosterSnapshot,
     ) {
-        // Passes are spawned so a slow riverctl call cannot hold up the next
-        // batch, and serialized so two never run side by side.
-        let passes = Arc::new(tokio::sync::Mutex::new(()));
-        // A resync that failed is retried, with backoff, until one succeeds.
-        // Changes keep being applied to the last good roster meanwhile.
+        let pending = Arc::new(std::sync::Mutex::new(PendingPasses::default()));
+        // Capacity one: a wake-up already queued covers any number more.
+        let (wake, woken) = mpsc::channel::<()>(1);
+        let runner = tokio::spawn(run_passes(
+            self.config.clone(),
+            self.state.clone(),
+            self.members.clone(),
+            self.sponsor.clone(),
+            pending.clone(),
+            woken,
+            self.sweep_min_interval,
+        ));
+        // A failed read is retried, with backoff, until one succeeds. Changes
+        // keep being applied to the last good roster meanwhile.
         let mut retry: Option<(tokio::time::Instant, std::time::Duration)> = None;
+        let mut confirm_at: Option<tokio::time::Instant> = None;
         loop {
-            let first = match retry {
-                Some((at, _)) => tokio::select! {
-                    input = inputs.recv() => input,
-                    () = tokio::time::sleep_until(at) => Some(RosterInput::Resync),
-                },
-                None => inputs.recv().await,
+            let timer = match (retry, confirm_at) {
+                (Some((at, _)), _) => Some((at, RosterTimer::Retry)),
+                (None, Some(at)) => Some((at, RosterTimer::Confirm)),
+                (None, None) => None,
             };
-            let Some(first) = first else { return };
-            let mut batch = vec![first];
+            let first = match timer {
+                Some((at, kind)) => tokio::select! {
+                    input = inputs.recv() => input.map(Ok),
+                    () = tokio::time::sleep_until(at) => Some(Err(kind)),
+                },
+                None => inputs.recv().await.map(Ok),
+            };
+            let Some(first) = first else { break };
+            let mut batch = Vec::new();
+            let mut confirming = false;
+            match first {
+                Ok(input) => batch.push(input),
+                Err(RosterTimer::Retry) => batch.push(RosterInput::Resync),
+                Err(RosterTimer::Confirm) => {
+                    confirm_at = None;
+                    confirming = true;
+                }
+            }
             let deadline = tokio::time::Instant::now() + self.settle;
             let mut closed = false;
             loop {
@@ -1278,9 +1368,12 @@ impl RosterEvents {
                     Err(_settled) => break,
                 }
             }
-            let (work, resynced) = self.apply_batch(&mut snapshot, batch).await;
-            // A batch with no resync in it leaves a pending retry pending.
-            retry = match (resynced, retry) {
+            let outcome = self.apply_batch(&mut snapshot, confirming, batch).await;
+            if outcome.read == Some(true) && retry.is_some() {
+                tracing::info!("roster read recovered");
+            }
+            // A batch with no read in it leaves a pending retry pending.
+            retry = match (outcome.read, retry) {
                 (None, retry) => retry,
                 (Some(true), _) => None,
                 (Some(false), None) => {
@@ -1291,28 +1384,39 @@ impl RosterEvents {
                     Some((tokio::time::Instant::now() + wait, wait))
                 }
             };
-            self.act(&snapshot, work, &passes).await;
+            if outcome.confirm {
+                confirm_at = Some(tokio::time::Instant::now() + self.confirm_after);
+            }
+            self.act(&snapshot, outcome.work, &pending, &wake).await;
             if closed {
-                return;
+                break;
             }
         }
+        // Let the passes already asked for finish.
+        drop(wake);
+        let _ = runner.await;
     }
 
     /// Apply a batch in order. A resync replaces the rows with a fresh read,
     /// so changes queued before it are superseded and changes after it are
-    /// applied on top. Returns the work and, if the batch held a resync,
-    /// whether the last one succeeded (when it failed, the batch's changes
-    /// went onto the last good roster).
+    /// applied on top. A confirming read (`confirming`, first) replaces them
+    /// too, but asks for work only if the room differs from the roster.
     async fn apply_batch(
         &self,
         snapshot: &mut crate::river_action::RosterSnapshot,
+        confirming: bool,
         batch: Vec<RosterInput>,
-    ) -> (RosterWork, Option<bool>) {
-        let mut work = RosterWork::default();
-        let mut resynced = None;
-        for input in batch {
+    ) -> BatchOutcome {
+        let mut outcome = BatchOutcome::default();
+        let reads = confirming
+            .then_some(None)
+            .into_iter()
+            .chain(batch.into_iter().map(Some));
+        for input in reads {
             match input {
-                RosterInput::Resync => {
+                // A full read: the confirming one (None) or a resync.
+                None | Some(RosterInput::Resync) => {
+                    let confirm = input.is_none();
                     match crate::river_action::fetch_roster_snapshot(
                         &self.config.river,
                         &self.config.room.owner_verifying_key,
@@ -1320,16 +1424,26 @@ impl RosterEvents {
                     .await
                     {
                         Ok(fresh) => {
+                            let differs = fresh != *snapshot;
                             *snapshot = fresh;
                             // Whatever came before is in the read.
-                            work = RosterWork::after_resync();
-                            resynced = Some(true);
+                            if !confirm || differs {
+                                outcome.work = RosterWork::after_resync();
+                            }
+                            if confirm && differs {
+                                tracing::info!(
+                                    "the confirming roster read differed from the roster kept \
+                                     from events; acted on it"
+                                );
+                            }
+                            outcome.read = Some(true);
+                            outcome.confirm = !confirm;
                         }
                         Err(error) => {
-                            resynced = Some(false);
+                            outcome.read = Some(false);
                             tracing::warn!(
                                 error = %format!("{error:#}"),
-                                "roster resync failed; keeping the last known-good roster \
+                                "roster read failed; keeping the last known-good roster \
                                  and retrying"
                             );
                             crate::alarm::raise(
@@ -1339,25 +1453,26 @@ impl RosterEvents {
                         }
                     }
                 }
-                RosterInput::Change(change) => {
+                Some(RosterInput::Change(change)) => {
                     let applied = snapshot.apply(&change);
                     tracing::info!(
                         event = change.kind(),
                         changed = applied.changed,
                         "room change"
                     );
-                    work.note(&change, applied.changed);
+                    outcome.work.note(&change, applied.changed);
                 }
             }
         }
-        (work, resynced)
+        outcome
     }
 
     async fn act(
         &self,
         snapshot: &crate::river_action::RosterSnapshot,
         work: RosterWork,
-        passes: &Arc<tokio::sync::Mutex<()>>,
+        pending: &std::sync::Mutex<PendingPasses>,
+        wake: &mpsc::Sender<()>,
     ) {
         let config = &self.config;
         let room_owner = &config.room.owner_verifying_key;
@@ -1375,39 +1490,45 @@ impl RosterEvents {
                 .await;
             }
         }
-        if work.resynced {
-            if let Err(error) =
-                record_roster_nicknames(&self.state, &self.members, room_owner, &fresh)
-            {
-                tracing::warn!(
-                    error = %format!("{error:#}"),
-                    "could not record nicknames from the roster"
-                );
-            }
+        let recorded = if work.resynced {
+            record_roster_nicknames(&self.state, &self.members, room_owner, &fresh)
         } else {
-            if let Err(error) = record_reported_nicknames(
+            record_reported_nicknames(
                 &self.state,
                 &self.members,
                 room_owner,
                 &fresh,
                 &work.nicknames,
-            ) {
+            )
+        };
+        if let Err(error) = recorded {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "could not record nicknames from the roster"
+            );
+        }
+        let now = Utc::now();
+        for key in &work.departed {
+            // Listed again by the end of the batch: not a departure.
+            if fresh.label_of_key.contains_key(key) || fresh.provisional_keys.contains(key) {
+                continue;
+            }
+            if let Err(error) = self.state.note_member_departed(room_owner, key, now) {
                 tracing::warn!(
                     error = %format!("{error:#}"),
-                    "could not record nicknames from room events"
+                    "could not record a member's departure"
                 );
             }
-            for key in &work.departed {
-                // Listed again by the end of the batch: not a departure.
-                if fresh.label_of_key.contains_key(key) || fresh.provisional_keys.contains(key) {
-                    continue;
-                }
-                if let Err(error) = self.state.note_member_departed(room_owner, key, Utc::now()) {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "could not record a member's departure"
-                    );
-                }
+        }
+        for key in &work.returned {
+            if work.departed.contains(key) {
+                continue;
+            }
+            if let Err(error) = self.state.note_member_returned(room_owner, key) {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "could not record a member's return"
+                );
             }
         }
         if work.publish && !work.resynced {
@@ -1430,37 +1551,88 @@ impl RosterEvents {
         if !(work.retract || work.reban || work.sweep) {
             return;
         }
-        // Who the room lists right now, so a member it still lists is never
-        // treated as banned (see `retract_for_recorded_bans`).
-        let present: std::collections::HashSet<String> =
-            fresh.nicknames.iter().map(|(id, _)| id.clone()).collect();
-        let task_config = config.clone();
-        let task_state = self.state.clone();
-        let task_members = self.members.clone();
-        let task_sponsor = self.sponsor.clone();
-        let passes = passes.clone();
-        let swept_roster = fresh;
-        tokio::spawn(async move {
-            let _serialized = passes.lock().await;
-            // A member banned by anyone, including by hand with the owner key,
-            // is learned about here: River emits no delete event for the
-            // messages a ban sweeps away.
-            if work.retract {
-                retract_for_recorded_bans(&task_config, &task_state, &present).await;
+        {
+            let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retract |= work.retract;
+            pending.reban |= work.reban;
+            pending.sweep |= work.sweep;
+            pending.roster = Some(fresh);
+        }
+        // Full means a wake-up is already queued: nothing is lost.
+        let _ = wake.try_send(());
+    }
+}
+
+fn pending_is_empty(pending: &std::sync::Mutex<PendingPasses>) -> bool {
+    let pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    !(pending.retract || pending.reban || pending.sweep)
+}
+
+/// Run the passes room changes ask for, one at a time, in a fixed order:
+/// retraction, then the re-ban pass, then the sponsor sweep (after the re-ban
+/// pass, so a key it just banned is in the abuse record before sponsorship
+/// reads it). Requests made while a pass runs are merged, so a burst of
+/// batches costs one pass of each kind, and a sweep runs at most once per
+/// `sweep_min_interval`, a later request waiting out the rest of it.
+async fn run_passes(
+    config: Arc<Config>,
+    state: Arc<ModerationState>,
+    members: Arc<MemberRegistry>,
+    sponsor: Option<Arc<crate::sponsor::Sponsor>>,
+    pending: Arc<std::sync::Mutex<PendingPasses>>,
+    mut woken: mpsc::Receiver<()>,
+    sweep_min_interval: std::time::Duration,
+) {
+    let mut swept_roster = RoomRoster::default();
+    let mut sweep_waiting = false;
+    let mut last_sweep: Option<tokio::time::Instant> = None;
+    loop {
+        let sweep_due = last_sweep
+            .map(|at| at + sweep_min_interval)
+            .filter(|_| sweep_waiting);
+        let open = match sweep_due {
+            Some(at) => tokio::select! {
+                woke = woken.recv() => woke.is_some(),
+                () = tokio::time::sleep_until(at) => true,
+            },
+            None => woken.recv().await.is_some(),
+        };
+        // The roster task is gone: run what it asked for last, then stop.
+        if !open && !sweep_waiting && pending_is_empty(&pending) {
+            return;
+        }
+        let taken = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(roster) = taken.roster {
+            swept_roster = roster;
+        }
+        // A member banned by anyone, including by hand with the owner key, is
+        // learned about here: River emits no delete event for the messages a
+        // ban sweeps away.
+        if taken.retract {
+            // Who the room lists right now, so a member it still lists is
+            // never treated as banned (see `retract_for_recorded_bans`).
+            let present: std::collections::HashSet<String> = swept_roster
+                .nicknames
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect();
+            retract_for_recorded_bans(&config, &state, &present).await;
+        }
+        if taken.reban {
+            reban_fallen_off(&config, &state, &swept_roster).await;
+        }
+        sweep_waiting |= taken.sweep;
+        let allowed = !open || last_sweep.is_none_or(|at| at.elapsed() >= sweep_min_interval);
+        if sweep_waiting && allowed {
+            sweep_waiting = false;
+            last_sweep = Some(tokio::time::Instant::now());
+            // Silent.
+            if let Some(sponsor) = &sponsor {
+                sponsor
+                    .sweep(&config, &state, &members, &swept_roster)
+                    .await;
             }
-            if work.reban {
-                reban_fallen_off(&task_config, &task_state, &swept_roster).await;
-            }
-            // After the re-ban pass, so a key it just banned is in the abuse
-            // record before sponsorship reads it. Silent.
-            if work.sweep {
-                if let Some(sponsor) = task_sponsor {
-                    sponsor
-                        .sweep(&task_config, &task_state, &task_members, &swept_roster)
-                        .await;
-                }
-            }
-        });
+        }
     }
 }
 
@@ -10492,14 +10664,14 @@ mod tests {
         );
         let refresh = code_between(
             &squashed_code_only(),
-            "asyncfnact(",
+            "asyncfnrun_passes(",
             "asyncfnlocal_expiry_loop(",
         );
         in_order(
             &refresh,
             &[
-                "reban_fallen_off(&task_config,&task_state,&swept_roster).await;",
-                ".sweep(&task_config,&task_state,&task_members,&swept_roster)",
+                "reban_fallen_off(&config,&state,&swept_roster).await;",
+                ".sweep(&config,&state,&members,&swept_roster)",
             ],
         );
     }
@@ -12106,10 +12278,9 @@ mod tests {
         // Bans made by anyone are read from the room's ban list when a room
         // change calls for it (see `RosterWork::note`), never inferred from
         // absence alone.
-        let fetched = code_between(&code, "asyncfnact(", "asyncfnlocal_expiry_loop(");
-        assert!(fetched.contains(
-            "ifwork.retract{retract_for_recorded_bans(&task_config,&task_state,&present).await;}"
-        ));
+        let fetched = code_between(&code, "asyncfnrun_passes(", "asyncfnlocal_expiry_loop(");
+        assert!(fetched.contains("iftaken.retract{"));
+        assert!(fetched.contains("retract_for_recorded_bans(&config,&state,&present).await;}"));
         let recorded = code_between(
             &code,
             "asyncfnretract_for_recorded_bans(",
@@ -12123,14 +12294,19 @@ mod tests {
             ],
         );
 
-        // `present` is built from the roster this batch produced.
+        // `present` is built from the newest roster a batch handed over.
         in_order(
             &fetched,
             &[
-                "letfresh=snapshot.roster();",
-                "letpresent:std::collections::HashSet<String>=fresh.nicknames.iter()",
+                "ifletSome(roster)=taken.roster{swept_roster=roster;}",
+                "letpresent:std::collections::HashSet<String>=swept_roster.nicknames.iter()",
                 "retract_for_recorded_bans(",
             ],
+        );
+        let act = code_between(&code, "asyncfnact(", "asyncfnrun_passes(");
+        in_order(
+            &act,
+            &["letfresh=snapshot.roster();", "pending.roster=Some(fresh);"],
         );
 
         // The sweep takes posted replies and same-name deadlines, and leaves a
@@ -12658,10 +12834,8 @@ mod tests {
             "state.take_name_notices_where(room_owner,|notice|is_removed(&notice.member_id))"
         ));
         // A ban retracts through the room-change pass; expiry is on a clock.
-        let pass = code_between(&code, "asyncfnact(", "asyncfnlocal_expiry_loop(");
-        assert!(
-            pass.contains("retract_for_recorded_bans(&task_config,&task_state,&present).await;")
-        );
+        let pass = code_between(&code, "asyncfnrun_passes(", "asyncfnlocal_expiry_loop(");
+        assert!(pass.contains("retract_for_recorded_bans(&config,&state,&present).await;"));
         let expiry = code_between(
             &code,
             "asyncfnlocal_expiry_loop(",
@@ -17591,6 +17765,21 @@ esac
                 members: &[(&str, bool)],
                 sponsor: Option<Arc<crate::sponsor::Sponsor>>,
             ) -> Events {
+                events_tuned(
+                    members,
+                    sponsor,
+                    std::time::Duration::from_secs(3600),
+                    std::time::Duration::ZERO,
+                )
+                .await
+            }
+
+            async fn events_tuned(
+                members: &[(&str, bool)],
+                sponsor: Option<Arc<crate::sponsor::Sponsor>>,
+                confirm_after: std::time::Duration,
+                sweep_min_interval: std::time::Duration,
+            ) -> Events {
                 let live = Live::new(members, false).await;
                 let (inputs, receiver) = mpsc::unbounded_channel();
                 let task = tokio::spawn(
@@ -17603,6 +17792,8 @@ esac
                         settle: std::time::Duration::from_millis(20),
                         retry_min: std::time::Duration::from_millis(50),
                         retry_max: std::time::Duration::from_millis(200),
+                        confirm_after,
+                        sweep_min_interval,
                     }
                     .run(receiver, crate::river_action::RosterSnapshot::default()),
                 );
@@ -17936,6 +18127,117 @@ esac
                 assert_eq!(sponsor.sweeps_completed(), 2);
             }
 
+            /// A burst of removals (a full public room prunes one per join) is
+            /// one sweep per interval, not one per batch.
+            #[tokio::test]
+            async fn a_burst_of_removals_costs_one_sweep_per_interval() {
+                let live_for_sponsor = Live::new(&[], false).await;
+                let sponsor = test_sponsor(&live_for_sponsor);
+                let events = events_tuned(
+                    &[("FULLAAAA", false)],
+                    Some(sponsor.clone()),
+                    std::time::Duration::from_secs(3600),
+                    std::time::Duration::from_millis(800),
+                )
+                .await;
+                events.resync();
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while sponsor.sweeps_completed() < 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the resync sweeps");
+                for n in 0..5 {
+                    events.send(removed(&format!("GONE{n}AAA"), "pruned", true));
+                    // Each in its own batch.
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                assert_eq!(
+                    sponsor.sweeps_completed(),
+                    2,
+                    "the five removals waited out the interval and ran one sweep"
+                );
+            }
+
+            /// A change the stream's baseline missed (it read the room before
+            /// the resync did) is repaired by the one confirming read, and the
+            /// confirming read is not repeated.
+            #[tokio::test]
+            async fn the_confirming_read_repairs_a_change_the_stream_missed() {
+                let events = events_tuned(
+                    &[("FULLAAAA", false)],
+                    None,
+                    std::time::Duration::from_millis(400),
+                    std::time::Duration::ZERO,
+                )
+                .await;
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                // The room gained a member no event will report.
+                events.set_rows(rows(&[("FULLAAAA", false), ("MISSEDBB", false)]));
+                events
+                    .until("the confirming read", |_, r| {
+                        r.label_of_key.contains_key("KEYMISSEDBB")
+                    })
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                assert_eq!(
+                    events.calls("member list"),
+                    2,
+                    "one confirming read per connect"
+                );
+            }
+
+            /// A member the room reports removed and then added back keeps
+            /// their claim to their name.
+            #[tokio::test]
+            async fn a_member_who_returns_keeps_their_name() {
+                let events = events(&[("FULLAAAA", false), ("BACKBBBB", false)], None).await;
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYBACKBBBB")
+                    })
+                    .await;
+                events.quiet().await;
+                events.send(removed("BACKBBBB", "pruned", false));
+                events
+                    .until("the removal", |_, r| {
+                        !r.label_of_key.contains_key("KEYBACKBBBB")
+                    })
+                    .await;
+                events.quiet().await;
+                let state = &events.live.state;
+                assert!(state
+                    .nickname_holding(OWNER, "KEYBACKBBBB")
+                    .unwrap()
+                    .unwrap()
+                    .missing_since
+                    .is_some());
+                events.send(joined("BACKBBBB", "invited", false));
+                events
+                    .until("the return", |_, r| {
+                        r.label_of_key.contains_key("KEYBACKBBBB")
+                    })
+                    .await;
+                events.quiet().await;
+                assert!(state
+                    .nickname_holding(OWNER, "KEYBACKBBBB")
+                    .unwrap()
+                    .unwrap()
+                    .missing_since
+                    .is_none());
+                let later =
+                    Utc::now() + Duration::seconds(crate::state::ABSENCE_CONFIRM_SECONDS + 1);
+                assert_eq!(state.confirm_departures(OWNER, later).unwrap(), 0);
+            }
+
             /// A removal the room reports ends the member's claim to their name
             /// once the confirm time passes on the clock, with no full read.
             #[tokio::test]
@@ -17997,6 +18299,23 @@ esac
             assert!(run.contains("ensure_stream_events_supported(&config.river).await?;"));
             assert!(run.contains("Queued::Resync=>{let_=roster_inputs.send(RosterInput::Resync);"));
             assert!(run.contains("let_=roster_inputs.send(RosterInput::Change(change));"));
+            // A room change is never dropped on a full queue, and one that
+            // cannot be read asks for a resync.
+            in_order(
+                &reader,
+                &[
+                    "Ok(Ok(Some(event@RoomEvent::Change(_))))=>{",
+                    "ifsender.send(queued).await.is_err(){return;}",
+                    "Ok(Ok(Some(event)))=>{matchsender.try_send(",
+                ],
+            );
+            in_order(
+                &reader,
+                &[
+                    "AlarmKind::DroppedEvent",
+                    "ifcrate::river_stream::skipped_room_change(&error)&&sender.send(Queued::Resync).await.is_err()",
+                ],
+            );
             assert!(!code.contains("roster_refresh_loop"));
             // The only timers left: the clock-driven expiry (local only) and
             // the sponsor re-check (local until someone qualifies).

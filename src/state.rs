@@ -1827,6 +1827,36 @@ impl ModerationState {
         Ok(marked)
     }
 
+    /// The room reported this member added again: a departure noted for them
+    /// is void (they never stopped holding their name). Returns whether one
+    /// was cleared.
+    pub fn note_member_returned(&self, room_owner: &str, member_id: &str) -> Result<bool> {
+        let write = self.database.begin_write()?;
+        let cleared = {
+            let mut table = write.open_table(NICKNAME_HOLDERS)?;
+            let key = member_key(room_owner, member_id);
+            let held: Option<NicknameHolding> = table
+                .get(key.as_str())?
+                .map(|entry| serde_json::from_slice(entry.value()))
+                .transpose()?;
+            match held.filter(|held| held.missing_since.is_some()) {
+                Some(held) => {
+                    let updated = NicknameHolding {
+                        missing_since: None,
+                        missed_reads: 0,
+                        ..held
+                    };
+                    let encoded = serde_json::to_vec(&updated)?;
+                    table.insert(key.as_str(), encoded.as_slice())?;
+                    true
+                }
+                None => false,
+            }
+        };
+        write.commit()?;
+        Ok(cleared)
+    }
+
     /// End every spell whose absence is confirmed: `ABSENCE_CONFIRM_READS`
     /// misses (or a reported departure) and `ABSENCE_CONFIRM_SECONDS` since the
     /// first, with no sighting in between. The same test a full roster read
