@@ -78,14 +78,19 @@ later), reads the member list in full on every (re)connect, and applies
 it can affect: a ban (or a removal by a ban) reads the ban list and retracts
 replies to the banned member; a join or a fallen-off ban runs the re-ban pass; a
 removal, a ban or a `max_members` change runs a sponsor sweep; a join or rename
-updates the name registry. The kinds are listed explicitly, never `all`, so a
+updates the name registry. Passes asked for while one runs are merged, and a
+sponsor sweep runs at most once a minute. One more member-list read a minute
+after each reconnect catches a change that fell between the stream's starting
+read and the reconnect's, and a room change the reader cannot parse triggers a
+full read. The kinds are listed explicitly, never `all`, so a
 later riverctl cannot add event types the parser rejects. With an older riverctl
 the service stops at startup with the version it needs: there is no polling
 fallback. Install riverctl 0.2.34 before this moderator, and roll the moderator
 back before riverctl.
 
-Known gap: no stream event reports a change of deputy grants, so deputy
-standing is read only on each reader (re)connect.
+Known gap: no stream event reports a change of deputy grants. A grant made is
+seen only at the next reader (re)connect; a grant by a member who leaves stops
+counting as soon as the removal is reported.
 
 Two things still run on a clock, and neither reads the room: name notices
 expire six hours after posting, and a member the room reported as removed loses

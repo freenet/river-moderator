@@ -18195,7 +18195,8 @@ esac
             }
 
             /// A member the room reports removed and then added back keeps
-            /// their claim to their name.
+            /// their claim to their name, even before their nickname record
+            /// arrives.
             #[tokio::test]
             async fn a_member_who_returns_keeps_their_name() {
                 let events = events(&[("FULLAAAA", false), ("BACKBBBB", false)], None).await;
@@ -18220,12 +18221,11 @@ esac
                     .unwrap()
                     .missing_since
                     .is_some());
-                events.send(joined("BACKBBBB", "invited", false));
-                events
-                    .until("the return", |_, r| {
-                        r.label_of_key.contains_key("KEYBACKBBBB")
-                    })
-                    .await;
+                // Back with no nickname record yet (river#304): no nickname
+                // report reaches the registry, so only the join clears it.
+                let mut back = joined("BACKBBBB", "invited", false);
+                back["nickname"] = serde_json::Value::Null;
+                events.send(back);
                 events.quiet().await;
                 assert!(state
                     .nickname_holding(OWNER, "KEYBACKBBBB")

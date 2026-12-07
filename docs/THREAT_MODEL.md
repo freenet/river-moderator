@@ -660,10 +660,10 @@ Limits. None of them removes a reply that should stay:
 - riverctl does not replay deletions after a reconnect, so a target deleted
   while the reader was stalled is never seen as deleted;
 - a ban made while the reader was disconnected is seen only by the ban-list
-  read that follows the reconnect. The reconnect's member-list read runs a few
-  seconds after the new stream starts; if the stream reads its starting state
-  later than that (a slow node), a ban landing between the two reads is not
-  acted on until the next ban event or reconnect;
+  read that follows the reconnect. The stream reads its starting state at
+  about the time of the reconnect's member-list read; a ban landing between
+  the two is acted on at the confirming read a minute later, and only if that
+  read shows the roster changed;
 - a reply that was still being classified or sent when its target's author
   was banned is retracted at the next ban-list read (the next ban event or
   reconnect), not at once;
