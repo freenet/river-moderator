@@ -1,7 +1,16 @@
+# Rollout order: install riverctl 0.2.34 or later BEFORE this moderator (it
+# reads room events with `message stream --events` and refuses to start on an
+# older riverctl), and roll the moderator back BEFORE rolling riverctl back.
+
 [Unit]
 Description=River room moderator
 After=network-online.target freenet-gateway.service
 Wants=network-online.target freenet-gateway.service
+# Never stop restarting: a failure that heals on its own (riverctl replaced
+# by its auto-update, say) must not leave the unit failed until someone runs
+# `reset-failed`. The restarts back off instead (RestartSteps below), and the
+# alarm each failed start raises says why.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -15,7 +24,12 @@ RuntimeDirectory=river-moderator
 UMask=0077
 Environment=RUST_LOG=river_moderator=info
 Restart=on-failure
+# 5 s, growing over 10 restarts to one every 2 minutes (systemd 254+). The
+# step count is not reset by a long healthy run, so the cap is what every
+# later failure costs: keep it short.
 RestartSec=5s
+RestartSteps=10
+RestartMaxDelaySec=2min
 TimeoutStopSec=20s
 
 NoNewPrivileges=yes

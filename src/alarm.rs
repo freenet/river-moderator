@@ -119,6 +119,18 @@ pub enum AlarmKind {
     /// claim was released and the member is not retried for a cooldown. Only a
     /// human, or a permitted cascade, can remove such a member.
     BanRefusedPrecondition,
+    /// The installed riverctl cannot stream room events (`message stream
+    /// --events`), so the roster cannot be kept. The service stops.
+    RoomEventsUnsupported,
+    /// Reloading the roster after the reader (re)connected failed. Room events
+    /// are applied to the last good roster until a retry succeeds.
+    RosterResyncFailed,
+    /// A room-change pass (retraction, re-ban, sponsor sweep) failed, most
+    /// likely on a panic. It is retried on the pass's backoff.
+    RosterPassesStopped,
+    /// The roster task stopped, most likely on a panic. The service exits
+    /// non-zero so it restarts with a fresh roster.
+    RosterTaskStopped,
 }
 
 #[derive(Default)]
@@ -203,10 +215,19 @@ impl Alarms {
     }
 
     fn emit(&self, kind: AlarmKind, detail: &str, always: bool) -> bool {
-        self.emit_with(kind, detail, always, false)
+        self.emit_with(kind, detail, always, false, false)
     }
 
-    fn emit_with(&self, kind: AlarmKind, detail: &str, always: bool, always_hook: bool) -> bool {
+    /// `wait_hook`: wait for the hook (up to `HOOK_TIMEOUT`) before returning,
+    /// for an alarm the process exits right after.
+    fn emit_with(
+        &self,
+        kind: AlarmKind,
+        detail: &str,
+        always: bool,
+        always_hook: bool,
+        wait_hook: bool,
+    ) -> bool {
         let (written, sink, counts, hook) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return false;
@@ -253,13 +274,7 @@ impl Alarms {
             return false;
         }
         tracing::error!(alarm = ?kind, detail, count = counts.get(&kind).copied().unwrap_or(0), "ALARM");
-        if let Some(hook) = hook {
-            let _thread = run_hook(hook, kind, detail, HOOK_TIMEOUT);
-            #[cfg(test)]
-            if let (Some(thread), Ok(mut inner)) = (_thread, self.inner.lock()) {
-                inner.hook_threads.push(thread);
-            }
-        }
+        let thread = hook.and_then(|hook| run_hook(hook, kind, detail, HOOK_TIMEOUT));
         if let Some(path) = sink {
             let line = serde_json::json!({
                 "recorded_at": chrono::Utc::now(),
@@ -276,6 +291,16 @@ impl Alarms {
                 tracing::error!(error = %error, path = %path.display(), "could not write the alarm record");
             }
         }
+        if let Some(thread) = thread {
+            if wait_hook {
+                let _ = thread.join();
+            } else {
+                #[cfg(test)]
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.hook_threads.push(thread);
+                }
+            }
+        }
         true
     }
 
@@ -284,7 +309,14 @@ impl Alarms {
     /// consumer does the limiting and batching, so nothing waits in memory for
     /// a later event and a restart loses nothing.
     pub fn raise_each(&self, kind: AlarmKind, detail: &str) {
-        self.emit_with(kind, detail, true, true);
+        self.emit_with(kind, detail, true, true, false);
+    }
+
+    /// As `record`, and runs the hook every time and WAITS for it (up to
+    /// `HOOK_TIMEOUT`): for an alarm the process exits right after, which
+    /// would otherwise end the hook's thread before it ran.
+    pub fn record_fatal(&self, kind: AlarmKind, detail: &str) {
+        self.emit_with(kind, detail, true, true, true);
     }
 
     /// Wait for every hook thread started so far (tests only).
@@ -462,6 +494,12 @@ pub fn record(kind: AlarmKind, detail: &str) {
     with_alarms(|alarms| alarms.record(kind, detail));
 }
 
+/// An alarm the process exits right after: recorded, and the hook run to
+/// completion (bounded by its timeout) before this returns.
+pub fn record_fatal(kind: AlarmKind, detail: &str) {
+    with_alarms(|alarms| alarms.record_fatal(kind, detail));
+}
+
 /// The notice that an unconfirmed ban of a full member was reduced to a warning.
 /// The hook runs once per event; it only spools the notification.
 pub fn full_member_ban_reduced(decision_id: &str) {
@@ -619,6 +657,25 @@ mod tests {
             "newcomer_budget_exhausted|spent|newcomer_budget_exhausted|spent",
             "exactly one call, for the written alarm"
         );
+    }
+
+    /// A fatal alarm runs the hook every time and has waited for it by the
+    /// time it returns, since the process exits next.
+    #[test]
+    fn a_fatal_alarm_waits_for_its_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let hook = script(
+            dir.path(),
+            &format!("sleep 0.3; echo \"$1\" >> {}", out.display()),
+        );
+        let alarms = Alarms::new();
+        alarms.configure(Duration::from_secs(3600), None);
+        alarms.set_hook(Some(hook));
+        alarms.record_fatal(AlarmKind::RosterTaskStopped, "stopped");
+        alarms.record_fatal(AlarmKind::RosterTaskStopped, "stopped again");
+        let text = std::fs::read_to_string(&out).unwrap_or_default();
+        assert_eq!(text.lines().count(), 2, "{text:?}");
     }
 
     /// A hook that cannot start, or exits non-zero, changes nothing for the

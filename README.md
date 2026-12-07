@@ -21,9 +21,15 @@ the service's own credential.
 ## Getting started
 
 1. Build: `cargo build --release` (binary at `target/release/river-moderator`).
-2. Install `riverctl` 0.2.32 or newer: the moderator needs the
+2. Install `riverctl` 0.2.34 or newer: the moderator needs the
    `author_verifying_key` and `invited_by_verifying_key` fields and the
-   mention spans in riverctl's JSON output, which older releases do not emit.
+   mention spans in riverctl's JSON output, and the room events of
+   `message stream --events` (see "riverctl version"), which older releases
+   do not emit. The service refuses to start with an older riverctl.
+   **Rollout order:** install riverctl 0.2.34 or later BEFORE upgrading the
+   moderator, and when rolling back, roll the moderator back BEFORE riverctl.
+   The systemd unit (`packaging/systemd/river-moderator.service`) says the
+   same, and stops restarting after 5 failed starts in 10 minutes.
    Give the moderator its own ordinary River identity (a member of the room,
    not its owner).
 3. Start from `config.example.toml`; the `[audit]` and `[policy]` tables have no
@@ -67,6 +73,73 @@ for a public action.
 
 ## riverctl version
 
+The moderator keeps the room's roster from room events rather than by polling
+`member list`. Its reader runs `riverctl message stream --events
+messages,reactions,deletes,members,bans,nicknames,config` (riverctl 0.2.34 or
+later), reads the member list in full on every (re)connect, and applies
+`member_added`, `member_removed`, `ban_added`, `ban_removed`,
+`nickname_changed` and `config_changed` to it. Each change runs only the passes
+it can affect: a ban (or a removal by a ban) reads the ban list and retracts
+replies to the banned member; a join or a fallen-off ban runs the re-ban pass; a
+removal, a ban or a `max_members` change runs a sponsor sweep; a join or rename
+updates the name registry. Passes asked for while one runs are merged, and a
+sponsor sweep runs at most once a minute. A re-ban or retraction pass that
+leaves work undone (a ban limit, a ban still settling, a failed send or read,
+more keys than one pass takes) runs again after 30 seconds, doubling to ten
+minutes, the old poll's interval. The retraction pass also runs every ten
+minutes, as it did under the poll (one `debug bans` read), for a reply posted to
+a banned member after the ban. A pass that panics is retried the same way; if
+the task running the passes stops, the service exits and restarts.
+A reconnect's read replaces the roster. Every other read is merged into it and
+never undoes what an event reported: one a minute after each reconnect (for a
+change between the stream's starting read and the reconnect's), one when a
+change names a member the roster does not hold or the reader cannot parse a
+room change (at most one a minute), and the periodic drift read. The first two
+only add and update rows, since they may be served from an older copy of the
+room than the reconnect's read; the drift read can also drop one. The drift
+read is permanent: every 30 minutes, or every ten while the deputy stopgap
+below is on, whatever event kinds the stream carries, and it acts only on a
+difference. Only a reported `member_removed` counts as a member leaving for the
+name registry; a read that no longer lists someone is one missed read. Room
+changes go from the reader to the roster task directly, so a slow
+classification never holds them up. Room changes can therefore be applied
+ahead of messages still queued for moderation, which only ever removes leniency
+(a member's removal or ban is known before their queued messages are judged). The kinds are listed explicitly, never `all`, so a
+later riverctl cannot add event types the parser rejects. With an older riverctl
+the service stops at startup with the version it needs: there is no polling
+fallback. Install riverctl 0.2.34 before this moderator, and roll the moderator
+back before riverctl.
+
+Known gaps, none of which riverctl 0.2.34 reports as an event:
+
+- Deputy grants. Until riverctl emits a `deputies` event kind
+  (freenet/river#1182), a TEMPORARY stopgap re-reads `member list` every ten
+  minutes, as the old poll did, so a revoked deputy loses the deputy
+  exemptions within ten minutes. It does this by running the drift read every
+  ten minutes instead of every 30. The stopgap turns itself off once
+  `deputies` is added to the reader's event kinds; the drift read stays. A grant by a member who leaves stops counting as soon as the removal
+  is reported, as it does in River.
+- A member's inviter changing while they stay in the room (if the room
+  contract allows it).
+- A member's nickname record disappearing while they stay in the room;
+  `member list` would then stop listing them.
+
+The last two are picked up by the drift read, or at the next reconnect.
+With an old riverctl the service refuses to start; a riverctl whose version
+cannot be read also stops startup, but not a later reconnect. Both raise the
+`room_events_unsupported` alarm, and the alarm hook runs to completion before
+the process exits. The packaged unit never gives up restarting: it backs off
+from 5 seconds to one restart every two minutes (`RestartSteps`,
+`RestartMaxDelaySec`, systemd 254 or later), so a cause that heals on its own,
+such as riverctl's auto-update, needs nobody to run `systemctl reset-failed`.
+
+Besides the drift read, two things run on a clock, and neither reads the room: name notices
+expire six hours after posting, and a member the room reported as removed loses
+their claim to their name once 30 minutes pass without their return. The
+sponsor loop also re-checks the roster's provisional members against the bot's
+own records every five minutes, because a member can come to qualify by time
+alone (`min_present_minutes`); the room is read only when one qualifies.
+
 The reader needs a riverctl whose message JSON includes `mentions` (with `name_source`), from the riverctl release containing river#1151. With an older riverctl the fix is inactive: the deterministic rules judge message text unmasked (see `docs/THREAT_MODEL.md`).
 
 ## Automatic sponsorship
@@ -80,16 +153,18 @@ have earned it, silently: it never posts to the room about it.
   never the room owner key, so every member it sponsors has one inviter.
 - When it checks: a couple of seconds after a message is judged clean, if that
   judgment leaves its author meeting the criteria on the bot's own records, and
-  again at each ten-minute roster refresh. So a newcomer is sponsored as soon
+  again at each room change that can alter the answer (a member leaving, a
+  ban, a `max_members` change) and at the five-minute local re-check
+  described under "riverctl version". So a newcomer is sponsored as soon
   as the message that completes their record is judged. The check after a
   judgment reads only the bot's own records first, with no model call and no
   riverctl call; the room is read only when the member qualifies on them. A
-  sweep started this way also runs the inviter alert and prunes old judgments,
-  as the refresh's sweep does. Only in enforce mode: in shadow mode the
-  refresh alone audits. A member that sweep did not sponsor (the room is at
-  the cap, say) is next checked at the refresh. So is a newcomer whose
-  messages qualify before `min_present_minutes` has passed, unless they post
-  another clean message after it has.
+  sweep started this way also runs the inviter alert and prunes old judgments.
+  Only in enforce mode: in shadow mode the re-check audits each qualifying
+  member once. A member that sweep did not sponsor (the room is at the cap,
+  say) is next swept after a room change runs a sweep, or an hour later. A
+  newcomer whose messages qualify before `min_present_minutes` has passed is
+  found by the re-check once it has.
 - Criteria: present at least 30 minutes (`min_present_minutes`), where present
   means the time since the bot first saw a message from that key; at least 3
   messages the bot judged clean, over at least 2 distinct minutes; no flagged
@@ -224,7 +299,8 @@ The moderator's nudges and warnings are retracted when the message they answer
 is deleted, and when its author is banned. A ban emits no delete event for the
 messages it sweeps, so bans the moderator performs retract at once, and any
 other ban (for example one made by hand with the owner key) is read from the
-room's ban list after the next ten-minute roster refresh. See
+room's ban list as soon as the stream reports the ban, again every ten minutes,
+and on a retry if the read fails. See
 `docs/THREAT_MODEL.md`, "Retraction of the moderator's replies".
 
 For high-volume rooms, ordinary messages are recorded without a provider call.

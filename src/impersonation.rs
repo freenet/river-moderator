@@ -213,7 +213,7 @@ fn default_word_sets() -> &'static (HashSet<String>, HashSet<String>) {
 
 /// How long before the moderator first observes a member they may already have
 /// been in the room. It covers the reader's batching (messages arrive in
-/// quarter-hour batches) and the ten-minute roster refresh, so a newcomer's
+/// quarter-hour batches) and the settling of room events, so a newcomer's
 /// first sighting is never taken for their arrival. Two members who take the
 /// same name within this window are left alone.
 pub const JOIN_MARGIN_SECONDS: i64 = 1800;

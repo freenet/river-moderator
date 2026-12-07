@@ -554,15 +554,15 @@ pub async fn init(config: &mut Config) -> Sponsor {
 }
 
 /// A request for a sponsor sweep, made when a message is judged clean so a
-/// newcomer who has met the criteria is sponsored within seconds rather than
-/// at the next ten-minute roster refresh.
+/// newcomer who has met the criteria is sponsored within seconds of the
+/// message that completes their record.
 ///
 /// `fire` never blocks and never awaits: it is called from message processing.
 /// Requests coalesce. Any number made while no sweep is waiting become ONE
 /// stored permit plus the set of members they named, so a burst of judgments
 /// is answered by one check (see `worth_a_sweep`) and at most one sweep. The
-/// sweep itself is the same `Sponsor::sweep` the refresh loop runs, with all of
-/// its checks.
+/// sweep itself is the same `Sponsor::sweep` the roster task runs on room
+/// changes, with all of its checks.
 #[derive(Clone, Default)]
 pub struct SweepTrigger(std::sync::Arc<TriggerInner>);
 
@@ -578,7 +578,8 @@ struct TriggerInner {
 }
 
 /// At most this many members wait on one trigger. Past it a request still
-/// wakes the loop but is not checked by name; the periodic sweep covers it.
+/// wakes the loop but is not checked by name; the loop's re-check of the
+/// roster's provisional members covers it.
 const MAX_TRIGGER_CANDIDATES: usize = 1024;
 
 impl SweepTrigger {
@@ -650,13 +651,29 @@ pub fn worth_a_sweep(
     candidates: &[(String, String)],
     now: DateTime<Utc>,
 ) -> bool {
-    let sponsor = &config.sponsor;
-    let room_owner = &config.room.owner_verifying_key;
     // Not when the sweep would only audit (shadow mode, or a service not in
     // enforce mode): such a sweep records nothing that would stop the next
     // request, so a chatty member would cause sweep after sweep. The periodic
     // sweep still audits them.
-    if !sponsor.enabled || !Sponsor::enforcing(config) || candidates.is_empty() {
+    if !Sponsor::enforcing(config) {
+        return false;
+    }
+    qualifies_locally(config, state, candidates, now)
+}
+
+/// `worth_a_sweep` without its enforce-mode gate: whether one of `candidates`
+/// passes the sweep's local checks right now. The re-check timer uses it in
+/// shadow mode, for members whose would-sponsor record is not yet audited
+/// (`Sponsor::shadow_audited`), so each is audited once.
+pub fn qualifies_locally(
+    config: &Config,
+    state: &ModerationState,
+    candidates: &[(String, String)],
+    now: DateTime<Utc>,
+) -> bool {
+    let sponsor = &config.sponsor;
+    let room_owner = &config.room.owner_verifying_key;
+    if !sponsor.enabled || candidates.is_empty() {
         return false;
     }
     match state.sponsorships_in_last_hour(room_owner, now) {
@@ -682,6 +699,22 @@ pub fn worth_a_sweep(
     })
 }
 
+/// The sponsored key is still listed as a provisional member under the
+/// record's label: the sponsorship did not take effect. One test for
+/// `Sponsor::reconcile` and `Sponsor::reconcile_due`, so the re-check never
+/// sweeps for a record the sweep would not act on.
+fn sponsorship_not_applied(record: &SponsoredRecord, roster: &RoomRoster) -> bool {
+    let Some(key) = record.verifying_key.as_deref() else {
+        return false;
+    };
+    roster.provisional_ids.contains(&record.member_id)
+        && roster
+            .verifying_keys
+            .get(&record.member_id)
+            .map(String::as_str)
+            == Some(key)
+}
+
 /// Process-lifetime sponsorship state: the audit log and what has been logged
 /// already so a repeated sweep does not log it again.
 pub struct Sponsor {
@@ -694,8 +727,8 @@ pub struct Sponsor {
     last_full_warning: Mutex<Option<DateTime<Utc>>>,
     consecutive_failures: std::sync::atomic::AtomicU32,
     rotation: std::sync::atomic::AtomicUsize,
-    /// Held for the whole of a sweep, so the periodic sweep and one triggered
-    /// by a judgment never run at the same time.
+    /// Held for the whole of a sweep, so a sweep the roster task runs and one
+    /// the trigger loop runs never run at the same time.
     sweep_lock: tokio::sync::Mutex<()>,
     /// Sweeps begun (waiting for the lock or running), for tests.
     sweeps_started: std::sync::atomic::AtomicU64,
@@ -732,6 +765,38 @@ impl Sponsor {
         self.sweep_lock.lock().await
     }
 
+    /// Whether a shadow-mode sweep has already audited this key as one it
+    /// would sponsor. Such a key is audited once per process.
+    pub fn shadow_audited(&self, key: &str) -> bool {
+        self.shadow_seen
+            .lock()
+            .map(|seen| seen.contains(key))
+            .unwrap_or(true)
+    }
+
+    /// Whether a sweep would reconcile a recorded sponsorship now: sponsorship
+    /// is enabled (only then does a sweep reconcile) and a record is an hour
+    /// old and still provisional in `roster`, by the same test `reconcile`
+    /// applies. Local only: reads the bot's records and the roster it is given.
+    pub fn reconcile_due(
+        config: &Config,
+        state: &ModerationState,
+        roster: &RoomRoster,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if !config.sponsor.enabled {
+            return false;
+        }
+        let room_owner = &config.room.owner_verifying_key;
+        let Ok(records) = state.sponsored_keys_of_room(room_owner) else {
+            return false;
+        };
+        records.iter().any(|record| {
+            now - record.sponsored_at >= Duration::hours(1)
+                && sponsorship_not_applied(record, roster)
+        })
+    }
+
     /// How many sweeps have finished in this process.
     pub fn sweeps_completed(&self) -> u64 {
         self.sweeps_completed
@@ -742,7 +807,7 @@ impl Sponsor {
     /// regardless, since it reads the bot's own ban records. Never fails: an
     /// error is logged and means no sponsorship this pass.
     ///
-    /// `roster_hint` is the refresh loop's roster, used only for the alert when
+    /// `roster_hint` is the roster kept from room events, used only for the alert when
     /// a fresh read fails. Sponsorship reads its own fresh roster, so a member
     /// mid-ban is not judged on a roster minutes old.
     pub async fn sweep(
@@ -752,7 +817,7 @@ impl Sponsor {
         members: &MemberRegistry,
         roster_hint: &RoomRoster,
     ) {
-        // One sweep at a time: the periodic sweep and a triggered one wait for
+        // One sweep at a time: the roster task's sweep and a triggered one wait for
         // each other rather than reading the same evidence side by side.
         self.sweeps_started
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -805,7 +870,7 @@ impl Sponsor {
 
     /// Real sponsorship needs both switches. A service in shadow or warn mode
     /// must not change the room's membership.
-    fn enforcing(config: &Config) -> bool {
+    pub fn enforcing(config: &Config) -> bool {
         config.sponsor.mode == SponsorMode::Enforce
             && config.service.mode == crate::config::Mode::Enforce
     }
@@ -825,13 +890,9 @@ impl Sponsor {
             let Some(key) = record.verifying_key.as_deref() else {
                 continue;
             };
-            let still_provisional = roster.provisional_ids.contains(&record.member_id)
-                && roster
-                    .verifying_keys
-                    .get(&record.member_id)
-                    .map(String::as_str)
-                    == Some(key);
-            if !still_provisional || now - record.sponsored_at < Duration::hours(1) {
+            if !sponsorship_not_applied(&record, roster)
+                || now - record.sponsored_at < Duration::hours(1)
+            {
                 continue;
             }
             let detail = format!(
@@ -1508,6 +1569,60 @@ mod tests {
         assert!(!all[0].clean);
     }
 
+    /// The re-check asks for a reconcile sweep only when a sweep would
+    /// reconcile: sponsorship on, the record an hour old, and its key still
+    /// provisional under the record's label by the test `reconcile` applies.
+    #[test]
+    fn reconcile_due_matches_what_reconcile_acts_on() {
+        let (_dir, state) = open_state();
+        let mut config = Config::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/config.example.toml"
+        )))
+        .unwrap();
+        config.room.owner_verifying_key = OWNER.into();
+        config.sponsor.enabled = true;
+        let at = Utc::now() - Duration::minutes(90);
+        let record = SponsoredRecord {
+            room_owner: OWNER.into(),
+            member_id: "NEWCOMER".into(),
+            verifying_key: Some("KEYNEWCOMER".into()),
+            sponsor_member_id: "SPONSOR1".into(),
+            sponsor_verifying_key: Some("KEYSPONSOR1".into()),
+            sponsored_at: at,
+            decision_id: "d".into(),
+        };
+        assert_eq!(
+            state.claim_sponsorship(&record, at, 10).unwrap(),
+            SponsorClaim::Claimed
+        );
+        let mut roster = RoomRoster::default();
+        roster.provisional_ids.insert("NEWCOMER".into());
+        roster.provisional_keys.insert("KEYNEWCOMER".into());
+        roster
+            .verifying_keys
+            .insert("NEWCOMER".into(), "KEYNEWCOMER".into());
+        let now = Utc::now();
+        assert!(Sponsor::reconcile_due(&config, &state, &roster, now));
+        assert!(!Sponsor::reconcile_due(
+            &config,
+            &state,
+            &roster,
+            at + Duration::minutes(59)
+        ));
+        // The label is held by a full member too (a ground collision): the
+        // sweep would not reconcile it, so the re-check does not ask.
+        let mut collided = roster.clone();
+        collided.provisional_ids.remove("NEWCOMER");
+        collided
+            .verifying_keys
+            .insert("NEWCOMER".into(), "KEYFULLMEMBER".into());
+        assert!(!Sponsor::reconcile_due(&config, &state, &collided, now));
+        // Sponsorship off: no sweep reconciles anything.
+        config.sponsor.enabled = false;
+        assert!(!Sponsor::reconcile_due(&config, &state, &roster, now));
+    }
+
     #[test]
     fn the_hourly_cap_and_the_per_key_gap_are_enforced_atomically() {
         let (_dir, state) = open_state();
@@ -1773,7 +1888,7 @@ esac
         assert_eq!(rig.calls("member sponsor").len(), 1);
     }
 
-    /// The periodic sweep and a triggered one never run at once: a sweep
+    /// Two sweeps (the roster task's and a triggered one) never run at once: a sweep
     /// waits for the lock, and the two together sponsor a member once.
     #[tokio::test]
     async fn sweeps_are_serialized_and_two_at_once_sponsor_once() {
