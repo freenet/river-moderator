@@ -26,6 +26,10 @@ the service's own credential.
    mention spans in riverctl's JSON output, and the room events of
    `message stream --events` (see "riverctl version"), which older releases
    do not emit. The service refuses to start with an older riverctl.
+   **Rollout order:** install riverctl 0.2.34 or later BEFORE upgrading the
+   moderator, and when rolling back, roll the moderator back BEFORE riverctl.
+   The systemd unit (`packaging/systemd/river-moderator.service`) says the
+   same, and stops restarting after 5 failed starts in 10 minutes.
    Give the moderator its own ordinary River identity (a member of the room,
    not its owner).
 3. Start from `config.example.toml`; the `[audit]` and `[policy]` tables have no
@@ -79,24 +83,41 @@ it can affect: a ban (or a removal by a ban) reads the ban list and retracts
 replies to the banned member; a join or a fallen-off ban runs the re-ban pass; a
 removal, a ban or a `max_members` change runs a sponsor sweep; a join or rename
 updates the name registry. Passes asked for while one runs are merged, and a
-sponsor sweep runs at most once a minute. One more member-list read a minute
-after each reconnect catches a change that fell between the stream's starting
-read and the reconnect's, and a room change the reader cannot parse triggers a
-full read. The kinds are listed explicitly, never `all`, so a
+sponsor sweep runs at most once a minute. A re-ban or retraction pass that
+leaves work undone (a ban limit, a ban still settling, a failed send or read,
+more keys than one pass takes) runs again after 30 seconds, doubling to ten
+minutes, the old poll's interval; a retraction a ban asked for runs once more
+five minutes later, for a reply that was still in flight when the ban landed.
+A reconnect's read replaces the roster. Every other read is merged into it and
+never undoes what an event reported: one a minute after each reconnect (for a
+change between the stream's starting read and the reconnect's), one when a
+change names a member the roster does not hold (at most one a minute), and the
+deputy stopgap below. A room change the reader cannot parse triggers a full
+read. Room changes go from the reader to the roster task directly, so a slow
+classification never holds them up. The kinds are listed explicitly, never `all`, so a
 later riverctl cannot add event types the parser rejects. With an older riverctl
 the service stops at startup with the version it needs: there is no polling
 fallback. Install riverctl 0.2.34 before this moderator, and roll the moderator
 back before riverctl.
 
-Known gap: no stream event reports a change of deputy grants. Until riverctl
-emits a `deputies` event kind, a temporary stopgap re-reads `member list` every
-ten minutes (as the old poll did) and takes deputy standing alone from it, so a
-revoked deputy loses the deputy exemptions within ten minutes. It turns itself
-off once `deputies` is added to the reader's event kinds. A grant by a member
-who leaves stops counting as soon as the removal is reported, as it does in
-River. With an old
-riverctl the service refuses to start; a riverctl whose version cannot be read
-also stops startup, but not a later reconnect.
+Known gaps, none of which riverctl 0.2.34 reports as an event:
+
+- Deputy grants. Until riverctl emits a `deputies` event kind
+  (freenet/river#1182), a TEMPORARY stopgap re-reads `member list` every ten
+  minutes, as the old poll did, so a revoked deputy loses the deputy
+  exemptions within ten minutes. The same read checks the roster against the
+  room: a difference beyond deputy grants is acted on as a resync would be.
+  The stopgap turns itself off once `deputies` is added to the reader's event
+  kinds. A grant by a member who leaves stops counting as soon as the removal
+  is reported, as it does in River.
+- A member's inviter changing while they stay in the room (if the room
+  contract allows it).
+- A member's nickname record disappearing while they stay in the room;
+  `member list` would then stop listing them.
+
+The last two are picked up by the stopgap's read, or at the next reconnect.
+With an old riverctl the service refuses to start; a riverctl whose version
+cannot be read also stops startup, but not a later reconnect.
 
 Besides that stopgap, two things run on a clock, and neither reads the room: name notices
 expire six hours after posting, and a member the room reported as removed loses
@@ -264,7 +285,8 @@ The moderator's nudges and warnings are retracted when the message they answer
 is deleted, and when its author is banned. A ban emits no delete event for the
 messages it sweeps, so bans the moderator performs retract at once, and any
 other ban (for example one made by hand with the owner key) is read from the
-room's ban list as soon as the stream reports the ban. See
+room's ban list as soon as the stream reports the ban, again five minutes
+later, and on a retry if the read fails. See
 `docs/THREAT_MODEL.md`, "Retraction of the moderator's replies".
 
 For high-volume rooms, ordinary messages are recorded without a provider call.

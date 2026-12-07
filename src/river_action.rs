@@ -500,6 +500,10 @@ pub struct RosterSnapshot {
     /// it can arrive in a later update), so these are held back until a
     /// `nickname_changed` for their key, and then listed.
     unlisted: Vec<ListedMember>,
+    /// Keys a room event has changed since the last full read replaced the
+    /// rows. For these keys the events are newer than any later read can be
+    /// shown to be, so a read merged in (`merged_with`) never overrides them.
+    touched: std::collections::BTreeSet<String>,
 }
 
 /// What applying one room event changed in a `RosterSnapshot`.
@@ -522,8 +526,73 @@ impl RosterSnapshot {
             serde_json::from_slice(json).context("invalid River member list response")?;
         Ok(Self {
             rows,
-            unlisted: Vec::new(),
+            ..Self::default()
         })
+    }
+
+    /// Every key the snapshot holds, listed or held back.
+    pub fn keys(&self) -> std::collections::BTreeSet<String> {
+        self.rows
+            .iter()
+            .chain(&self.unlisted)
+            .filter_map(|row| row.verifying_key.clone())
+            .collect()
+    }
+
+    /// Merge a later read into the snapshot without letting it undo an event.
+    ///
+    /// A read can be served from an older copy of the room. Replacing the rows
+    /// with it could then drop a member an event added (a banned key that
+    /// rejoined would never be seen again, since riverctl does not report the
+    /// same join twice) or restore one an event removed. So for every key an
+    /// event changed since the last full replacement, the snapshot's rows
+    /// stand, taking only deputy grants from the read (no event carries
+    /// those); for every other key the read stands.
+    pub fn merged_with(&self, fresh: &Self) -> Self {
+        let touched = |row: &ListedMember| {
+            row.verifying_key
+                .as_ref()
+                .is_some_and(|key| self.touched.contains(key))
+        };
+        let mut rows: Vec<ListedMember> = fresh
+            .rows
+            .iter()
+            .filter(|row| !touched(row))
+            .cloned()
+            .collect();
+        for row in self.rows.iter().filter(|row| touched(row)) {
+            let mut row = row.clone();
+            if let Some(read) = fresh.rows.iter().find(|candidate| {
+                candidate.verifying_key == row.verifying_key
+                    && candidate.provisional == row.provisional
+                    && candidate.member_id == row.member_id
+            }) {
+                row.deputized_by = read.deputized_by.clone();
+            }
+            rows.push(row);
+        }
+        Self {
+            rows,
+            unlisted: self.unlisted.clone(),
+            touched: self.touched.clone(),
+        }
+    }
+
+    /// `same_rows`, leaving deputy grants out of the comparison.
+    pub fn same_rows_except_deputies(&self, other: &Self) -> bool {
+        let strip = |snapshot: &Self| Self {
+            rows: snapshot
+                .rows
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    row.deputized_by.clear();
+                    row
+                })
+                .collect(),
+            ..Self::default()
+        };
+        strip(self).same_rows(&strip(other))
     }
 
     pub fn roster(&self) -> RoomRoster {
@@ -554,29 +623,6 @@ impl RosterSnapshot {
             rows
         }
         sorted(&self.rows) == sorted(&other.rows)
-    }
-
-    /// Take deputy grants, and nothing else, from a fresh read: each row
-    /// listed in both gets the fresh row's `deputized_by`. Rows, nicknames,
-    /// classes and inviters stay as events left them. Returns whether any
-    /// grant changed. Used only by the deputy re-read stopgap.
-    pub fn refresh_deputies(&mut self, fresh: &Self) -> bool {
-        let mut changed = false;
-        for row in &mut self.rows {
-            let Some(listed) = fresh.rows.iter().find(|candidate| {
-                candidate.verifying_key.is_some()
-                    && candidate.verifying_key == row.verifying_key
-                    && candidate.provisional == row.provisional
-                    && candidate.member_id == row.member_id
-            }) else {
-                continue;
-            };
-            if listed.deputized_by != row.deputized_by {
-                row.deputized_by = listed.deputized_by.clone();
-                changed = true;
-            }
-        }
-        changed
     }
 
     /// Whether the snapshot holds this key, listed or held back.
@@ -614,6 +660,7 @@ impl RosterSnapshot {
                 ..
             } => {
                 let key = member_verifying_key.as_str();
+                self.touched.insert(key.to_owned());
                 // A sponsored member was provisional and is now a full member:
                 // every row of the key goes. Any other join replaces the row of
                 // the same key and class (a replay after a reconnect).
@@ -667,6 +714,7 @@ impl RosterSnapshot {
                 ..
             } => {
                 let key = member_verifying_key.as_str();
+                self.touched.insert(key.to_owned());
                 self.rows.retain(|row| {
                     row.verifying_key.as_deref() != Some(key) || row.provisional != *provisional
                 });
@@ -707,8 +755,12 @@ impl RosterSnapshot {
                     row.nickname = nickname.clone();
                     self.rows.push(row);
                     listed = true;
+                    held = true;
                 } else if !held {
                     unknown_member = true;
+                }
+                if held {
+                    self.touched.insert(key.clone());
                 }
             }
             // No key: the label alone could name another member. Left to the
@@ -2527,7 +2579,7 @@ mod tests {
             other.apply(&change(
                 r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":null,"nickname":"Quiet"}"#,
             ));
-            assert_eq!(other, listed());
+            assert!(other.same_rows(&listed()) && !other.holds_key("KEYQUIET"));
             // ...and the rename of a member it no longer holds says so.
             let unknown = other.apply(&change(
                 r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":"Quiet","nickname":"Again"}"#,
@@ -2540,6 +2592,55 @@ mod tests {
                     r#"{"type":"member_added","room":"O","member":"POWCCCCC","member_verifying_key":"KEYPOW","nickname":null,"how":"proof_of_work","provisional":true,"invited_by":null,"invited_by_verifying_key":null}"#,
                 ))
                 .changed);
+        }
+
+        /// A merged read keeps every key an event touched as the events left
+        /// it (taking only deputy grants from the read), and takes every
+        /// other key from the read.
+        #[test]
+        fn a_merged_read_keeps_what_events_reported() {
+            let mut snapshot = listed();
+            snapshot.apply(&change(
+                r#"{"type":"member_added","room":"O","member":"NEWBBBBB","member_verifying_key":"KEYNEW","nickname":"New","how":"proof_of_work","provisional":true,"invited_by":null,"invited_by_verifying_key":null}"#,
+            ));
+            snapshot.apply(&change(
+                r#"{"type":"nickname_changed","room":"O","member":"FULLAAAA","member_verifying_key":"KEYFULL","previous_nickname":"Full","nickname":"Renamed"}"#,
+            ));
+            // An older read: no NEWBBBBB, FULLAAAA's old name but a new grant,
+            // and PROVAAAA (untouched) gone.
+            let older = RosterSnapshot::from_member_list(
+                br#"[
+                {"member_id":"DEPUTYAA","nickname":"Dep","deputized_by":[],"provisional":false,"verifying_key":"KEYDEP","invited_by":"OWNER001","invited_by_verifying_key":"KEYOWNER"},
+                {"member_id":"FULLAAAA","nickname":"Full","deputized_by":["OWNER001"],"provisional":false,"verifying_key":"KEYFULL","invited_by":"DEPUTYAA","invited_by_verifying_key":"KEYDEP"}
+            ]"#,
+            )
+            .unwrap();
+            let merged = snapshot.merged_with(&older);
+            let roster = merged.roster();
+            assert!(
+                roster.provisional_keys.contains("KEYNEW"),
+                "the join stands"
+            );
+            assert_eq!(
+                roster.nickname_of_key.get("KEYFULL").map(String::as_str),
+                Some("Renamed"),
+                "the rename stands"
+            );
+            assert!(
+                roster.deputy_keys.contains("KEYFULL"),
+                "the read's grant is taken"
+            );
+            assert!(!roster.deputies.contains("DEPUTYAA"), "and its revocation");
+            assert!(
+                !roster.provisional_keys.contains("KEYPROV"),
+                "an untouched key follows the read"
+            );
+            assert!(!merged.same_rows_except_deputies(&snapshot));
+            // A read that differs only in grants differs only in grants.
+            let mut granted = snapshot.clone();
+            granted.rows[0].deputized_by.clear();
+            assert!(granted.same_rows_except_deputies(&snapshot));
+            assert!(!granted.same_rows(&snapshot));
         }
 
         /// The confirming read compares members, not row order.

@@ -153,12 +153,17 @@ impl RoomChange {
 /// new kinds into skipped-event alarms.
 pub const STREAM_EVENT_KINDS: &str = "messages,reactions,deletes,members,bans,nicknames,config";
 
-/// Whether the stream reports deputy grants. riverctl 0.2.34 has no such kind,
-/// so `runtime::DEPUTY_REREAD_STOPGAP` re-reads them on a timer; adding a
-/// `deputies` kind to `STREAM_EVENT_KINDS` (with the riverctl that emits it)
-/// turns that timer off.
+/// Whether the stream reports deputy grants (freenet/river#1182). riverctl
+/// 0.2.34 has no such kind, so `runtime::DEPUTY_REREAD_STOPGAP` re-reads them
+/// on a timer; adding a `deputies` kind to `STREAM_EVENT_KINDS` (with the
+/// riverctl that emits it) turns that timer off.
 pub fn streams_deputies() -> bool {
-    STREAM_EVENT_KINDS.split(',').any(|kind| kind == "deputies")
+    kinds_include_deputies(STREAM_EVENT_KINDS)
+}
+
+/// Whether a `--events` kind list names `deputies`.
+pub fn kinds_include_deputies(kinds: &str) -> bool {
+    kinds.split(',').any(|kind| kind.trim() == "deputies")
 }
 
 /// The first riverctl whose `message stream` takes `--events` (river#1179).
@@ -388,6 +393,11 @@ pub struct RiverReader {
 impl RiverReader {
     pub async fn next_event(&mut self, max_event_bytes: usize) -> Result<Option<RoomEvent>> {
         read_event(&mut self.stdout, max_event_bytes).await
+    }
+
+    /// The subscription's output, for `runtime::pump_connection`.
+    pub fn stream(&mut self) -> &mut BufReader<ChildStdout> {
+        &mut self.stdout
     }
 
     pub fn process_id(&self) -> Option<u32> {
@@ -829,26 +839,46 @@ mod tests {
         )))
         .unwrap()
         .river;
+        crate::alarm::scoped();
         for (version, ok) in [("0.2.33", false), ("0.2.34", true), ("0.3.0", true)] {
             let path = dir.path().join(format!("riverctl-{version}"));
             std::fs::write(&path, format!("#!/bin/sh\necho 'river {version}'\n")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             config.riverctl_path = path;
             // A just-written script can fail to exec with ETXTBSY while another
-            // test's fork still holds its descriptor. The check lets an
-            // unreadable version through, so wait until it reads.
-            for _ in 0..100 {
-                if crate::river_action::riverctl_version(&config).await.is_ok() {
-                    break;
+            // test's fork still holds its descriptor (until that child execs,
+            // which is quick). Wait, with a deadline, until it reads, so the
+            // check below is about the version and never about the exec.
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while crate::river_action::riverctl_version(&config)
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            })
+            .await
+            .expect("the fake riverctl never became runnable");
             let result = ensure_stream_events_supported(&config, false).await;
             assert_eq!(result.is_ok(), ok, "{version}: {result:?}");
             if let Err(error) = result {
                 assert!(format!("{error:#}").contains("0.2.34"), "{error:#}");
             }
         }
+        // The refusal reached the alarms, not only the log.
+        assert_eq!(
+            crate::alarm::count(crate::alarm::AlarmKind::RoomEventsUnsupported),
+            1
+        );
+    }
+
+    #[test]
+    fn only_a_deputies_kind_turns_the_stopgap_off() {
+        assert!(!streams_deputies(), "riverctl 0.2.34 has no deputies kind");
+        assert!(kinds_include_deputies("messages,deputies,bans"));
+        assert!(kinds_include_deputies("deputies"));
+        assert!(!kinds_include_deputies("messages,members,nicknames"));
+        assert!(!kinds_include_deputies("all"), "never `all`");
     }
 
     /// A version that cannot be read stops startup, but not a reconnect,

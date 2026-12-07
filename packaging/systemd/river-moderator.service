@@ -1,7 +1,16 @@
+# Rollout order: install riverctl 0.2.34 or later BEFORE this moderator (it
+# reads room events with `message stream --events` and refuses to start on an
+# older riverctl), and roll the moderator back BEFORE rolling riverctl back.
+
 [Unit]
 Description=River room moderator
 After=network-online.target freenet-gateway.service
 Wants=network-online.target freenet-gateway.service
+# A startup that keeps failing (riverctl too old, say) is not retried forever
+# every 5 s: after 5 failed starts in 10 minutes the unit stays failed, and
+# the alarm each start raised has said why.
+StartLimitIntervalSec=600
+StartLimitBurst=5
 
 [Service]
 Type=simple

@@ -128,6 +128,9 @@ pub enum AlarmKind {
     /// The task that runs the room-change passes (retraction, re-ban, sponsor
     /// sweep) stopped, most likely on a panic. It is restarted.
     RosterPassesStopped,
+    /// The roster task stopped, most likely on a panic. The service exits
+    /// non-zero so it restarts with a fresh roster.
+    RosterTaskStopped,
 }
 
 #[derive(Default)]
