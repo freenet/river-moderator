@@ -1273,6 +1273,10 @@ enum ReadKind {
 struct RosterWork {
     /// The roster was reloaded from a full `member list` read.
     resynced: bool,
+    /// A periodic read succeeded: it counts as a full read for the name
+    /// registry's absence rule (`record_roster_nicknames`), even when it
+    /// changed nothing.
+    full_read: bool,
     /// The roster changed and is published to the shared copy.
     publish: bool,
     /// Keys whose nickname was reported, for the name registry.
@@ -1796,6 +1800,7 @@ impl RosterEvents {
                     // repair read soon after a resync may be served from an
                     // older copy of the room than the resync was.
                     let merged = snapshot.merged_with(&fresh, kind != ReadKind::Periodic);
+                    outcome.work.full_read |= kind == ReadKind::Periodic;
                     if merged.same_rows(snapshot) {
                         continue;
                     }
@@ -1863,7 +1868,7 @@ impl RosterEvents {
                 .await;
             }
         }
-        let recorded = if work.resynced {
+        let recorded = if work.resynced || work.full_read {
             record_roster_nicknames(&self.state, &self.members, room_owner, &fresh)
         } else {
             record_reported_nicknames(
@@ -2100,7 +2105,7 @@ async fn run_passes(
         if sweep_waiting && allowed {
             sweep_waiting = false;
             last_sweep = Some(tokio::time::Instant::now());
-            // Silent.
+            // Silent. A sweep that panics waits for the next interval.
             if let Some(sponsor) = sponsor.clone() {
                 let (config, state, members, roster) = (
                     config.clone(),
@@ -2108,7 +2113,7 @@ async fn run_passes(
                     members.clone(),
                     swept_roster.clone(),
                 );
-                isolated_pass("sponsor sweep", async move {
+                sweep_waiting = !isolated_pass("sponsor sweep", async move {
                     sponsor.sweep(&config, &state, &members, &roster).await;
                     true
                 })
@@ -19059,6 +19064,40 @@ esac
                         r.label_of_key.contains_key("KEYLATEBBBB")
                     })
                     .await;
+            }
+
+            /// A member who left with no `member_removed` (a skipped event) is
+            /// dropped by the drift read, and each periodic read after it
+            /// counts as a full read that missed them, so their name claim
+            /// ends after `ABSENCE_CONFIRM_READS` reads.
+            #[tokio::test]
+            async fn a_departure_with_no_event_ends_the_claim_on_periodic_reads() {
+                let mut tuning = Tuning::default();
+                tuning.drift_read = std::time::Duration::from_millis(150);
+                let events = events_with(&[("FULLAAAA", false)], None, tuning).await;
+                events.set_rows(rows(&[("FULLAAAA", false), ("GONEBBBB", false)]));
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYGONEBBBB")
+                    })
+                    .await;
+                events.set_rows(rows(&[("FULLAAAA", false)]));
+                let state = &events.live.state;
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while state
+                        .nickname_holding(OWNER, "KEYGONEBBBB")
+                        .unwrap()
+                        .is_some_and(|held| held.missed_reads < crate::state::ABSENCE_CONFIRM_READS)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("periodic reads count as misses");
+                let later =
+                    Utc::now() + Duration::seconds(crate::state::ABSENCE_CONFIRM_SECONDS + 1);
+                assert_eq!(state.confirm_departures(OWNER, later).unwrap(), 1);
             }
 
             /// A re-ban that fails is retried on a backoff, with no room event

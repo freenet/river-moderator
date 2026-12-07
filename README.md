@@ -129,7 +129,7 @@ With an old riverctl the service refuses to start; a riverctl whose version
 cannot be read also stops startup, but not a later reconnect. Both raise the
 `room_events_unsupported` alarm, and the alarm hook runs to completion before
 the process exits. The packaged unit never gives up restarting: it backs off
-from 5 seconds to one restart every ten minutes (`RestartSteps`,
+from 5 seconds to one restart every two minutes (`RestartSteps`,
 `RestartMaxDelaySec`, systemd 254 or later), so a cause that heals on its own,
 such as riverctl's auto-update, needs nobody to run `systemctl reset-failed`.
 

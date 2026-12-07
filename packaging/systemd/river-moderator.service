@@ -24,10 +24,12 @@ RuntimeDirectory=river-moderator
 UMask=0077
 Environment=RUST_LOG=river_moderator=info
 Restart=on-failure
-# 5 s, growing over 10 restarts to one every 10 minutes (systemd 254+).
+# 5 s, growing over 10 restarts to one every 2 minutes (systemd 254+). The
+# step count is not reset by a long healthy run, so the cap is what every
+# later failure costs: keep it short.
 RestartSec=5s
 RestartSteps=10
-RestartMaxDelaySec=10min
+RestartMaxDelaySec=2min
 TimeoutStopSec=20s
 
 NoNewPrivileges=yes
