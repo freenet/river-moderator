@@ -117,8 +117,10 @@ pub fn evaluate(config: &SponsorConfig, facts: &Facts<'_>) -> Result<Evidence, R
         return Err(Refusal::UnjudgedMessage);
     }
     let first_seen = facts.first_seen.ok_or(Refusal::NoFirstSeen)?;
-    // Clamped: a first message dated ahead of the clock is present now, not
-    // "negatively" present, so `min_present_minutes = 0` still admits it.
+    // Clamped at zero. `first_seen` is the bot's own observation time
+    // (`first_observed_at`), not the author's claimed time, so it is ahead of
+    // `now` only if the host clock stepped back; that must not refuse a member
+    // under `min_present_minutes = 0`.
     let present = (facts.now - first_seen).max(Duration::zero());
     if present < Duration::minutes(config.min_present_minutes as i64) {
         return Err(Refusal::NotPresentLongEnough);
@@ -571,6 +573,8 @@ struct TriggerInner {
     candidates: Mutex<HashSet<(String, String)>>,
     /// Requests answered, for tests that wait on one.
     handled: std::sync::atomic::AtomicU64,
+    /// Wake-ups of the waiting loop.
+    woken: std::sync::atomic::AtomicU64,
 }
 
 /// At most this many members wait on one trigger. Past it a request still
@@ -593,6 +597,14 @@ impl SweepTrigger {
     /// Wait for the next request.
     pub async fn wait(&self) {
         self.0.notify.notified().await;
+        self.0
+            .woken
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Times `wait` has returned, for tests that act while the loop settles.
+    pub fn woken(&self) -> u64 {
+        self.0.woken.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Take every request made so far: consume a stored permit, if any, and
@@ -627,7 +639,8 @@ impl SweepTrigger {
 /// the last hour and passes `evaluate_candidate` (the sweep's own evaluation:
 /// clean-message count and spread, no flag, warning or abuse record, not
 /// already sponsored) on what is recorded for their key, with the ban list not
-/// yet read. Called before a request is made and again before the sweep. Any error is false. This can only hold a sweep back: the sweep
+/// yet read, and only when the sweep would act (enforce mode). Called before a
+/// request is made and again before the sweep. Any error is false. This can only hold a sweep back: the sweep
 /// that follows reads the room and repeats every check before anything is
 /// signed. It keeps the sweep's order (cheap local checks before any riverctl
 /// call), so a request for someone who does not yet qualify costs nothing.
@@ -639,7 +652,11 @@ pub fn worth_a_sweep(
 ) -> bool {
     let sponsor = &config.sponsor;
     let room_owner = &config.room.owner_verifying_key;
-    if !sponsor.enabled || candidates.is_empty() {
+    // Not when the sweep would only audit (shadow mode, or a service not in
+    // enforce mode): such a sweep records nothing that would stop the next
+    // request, so a chatty member would cause sweep after sweep. The periodic
+    // sweep still audits them.
+    if !sponsor.enabled || !Sponsor::enforcing(config) || candidates.is_empty() {
         return false;
     }
     match state.sponsorships_in_last_hour(room_owner, now) {
@@ -680,6 +697,8 @@ pub struct Sponsor {
     /// Held for the whole of a sweep, so the periodic sweep and one triggered
     /// by a judgment never run at the same time.
     sweep_lock: tokio::sync::Mutex<()>,
+    /// Sweeps begun (waiting for the lock or running), for tests.
+    sweeps_started: std::sync::atomic::AtomicU64,
     /// Sweeps finished, for the logs and for tests that wait on a sweep.
     sweeps_completed: std::sync::atomic::AtomicU64,
 }
@@ -695,8 +714,16 @@ impl Sponsor {
             consecutive_failures: Default::default(),
             rotation: Default::default(),
             sweep_lock: tokio::sync::Mutex::new(()),
+            sweeps_started: Default::default(),
             sweeps_completed: Default::default(),
         }
+    }
+
+    /// How many sweeps have begun in this process (including one waiting for
+    /// the lock).
+    pub fn sweeps_started(&self) -> u64 {
+        self.sweeps_started
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Hold the sweep lock, as a sweep in progress does.
@@ -727,6 +754,8 @@ impl Sponsor {
     ) {
         // One sweep at a time: the periodic sweep and a triggered one wait for
         // each other rather than reading the same evidence side by side.
+        self.sweeps_started
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _serialized = self.sweep_lock.lock().await;
         self.sweep_serialized(config, state, members, roster_hint)
             .await;

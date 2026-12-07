@@ -907,15 +907,37 @@ async fn sponsor_trigger_loop(
 ) {
     // Never a model call: this loop holds no model client, and nothing it
     // calls takes one. It reads only judgments already recorded.
+    //
+    // Keys a triggered sweep looked at and did not sponsor. A refusal the sweep
+    // makes after reading the room (the member cap, a missing invite tree, an
+    // ambiguous label, a riverctl error) writes nothing the local check reads,
+    // so without this a qualified member posting again would get sweep after
+    // sweep. Such a key waits for the next sweep that is not this loop's own
+    // (the periodic one), which clears the set. Not a time cooldown: a key not
+    // in the set is answered at once.
+    let room_owner = &config.room.owner_verifying_key;
+    let mut not_sponsored: std::collections::HashSet<String> = Default::default();
+    let mut sweeps_seen = sponsor.sweeps_completed();
     loop {
         trigger.wait().await;
         tokio::time::sleep(settle).await;
         // Requests made during the settle are answered by this check.
-        let candidates = trigger.take();
+        let mut candidates = trigger.take();
+        if sponsor.sweeps_completed() > sweeps_seen {
+            not_sponsored.clear();
+        }
+        candidates.retain(|(_, key)| !not_sponsored.contains(key));
         if crate::sponsor::worth_a_sweep(&config, &state, &candidates, Utc::now()) {
             let hint = roster.read().await.clone();
             sponsor.sweep(&config, &state, &members, &hint).await;
+            for (_, key) in &candidates {
+                // An unreadable record counts as not sponsored: skip the key.
+                if !matches!(state.sponsored_key(room_owner, key), Ok(Some(_))) {
+                    not_sponsored.insert(key.clone());
+                }
+            }
         }
+        sweeps_seen = sponsor.sweeps_completed();
         trigger.mark_handled();
     }
 }
@@ -13782,67 +13804,185 @@ esac
             );
         }
 
+        /// Two provisional newcomers and the sponsor identity, as riverctl
+        /// lists them; same thresholds as `sponsorable_newcomer`.
+        fn sponsorable_pair(live: &mut Live) {
+            sponsorable_newcomer(live);
+            let rows = serde_json::json!([
+                {"member_id":"NEWCOMER","nickname":"n","provisional":true,"verifying_key":"KEYNEWCOMER"},
+                {"member_id":"SECONDNC","nickname":"m","provisional":true,"verifying_key":"KEYSECONDNC"},
+                {"member_id":"SPONSOR1","nickname":"s","deputized_by":[],"verifying_key":"KEYSPONSOR1",
+                 "invited_by":"OWNER001","invited_by_verifying_key":"KEYOWNER001"}
+            ]);
+            std::fs::write(
+                live.control.join("members.json"),
+                serde_json::to_vec(&rows).unwrap(),
+            )
+            .unwrap();
+        }
+
+        /// Wait until `ready` holds, polling; fails after 20 s.
+        async fn until(what: &str, ready: impl Fn() -> bool) {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !ready() {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        }
+
         /// A request made while a sweep is in progress gets exactly one more
-        /// sweep, however many requests are made. Shadow mode, so the newcomer
-        /// stays a candidate after each sweep.
+        /// sweep. The room is at the member cap, so neither sweep sponsors and
+        /// each newcomer stays a candidate.
         #[tokio::test]
         async fn requests_during_a_sweep_get_exactly_one_more() {
-            let mut live =
-                Live::scripted(&[("NEWCOMER", true)], &["allow:none", "allow:none"]).await;
-            sponsorable_newcomer(&mut live);
-            shadow(&mut live);
+            let mut live = Live::scripted(
+                &[("NEWCOMER", true), ("SECONDNC", true)],
+                &["allow:none", "allow:none", "allow:none", "allow:none"],
+            )
+            .await;
+            sponsorable_pair(&mut live);
+            live.tweak(|c| c.sponsor.member_cap_percent = 10);
             let sponsor = test_sponsor(&live);
             live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
             live.send("NEWCOMER", 2, ORDINARY, -2700, -2700).await;
+            live.send("SECONDNC", 1, ORDINARY, -2800, -2800).await;
+            assert_eq!(
+                live.sponsor_trigger.take(),
+                vec![("NEWCOMER".to_owned(), "KEYNEWCOMER".to_owned())],
+                "only the newcomer with two clean messages qualifies yet"
+            );
             let held = sponsor.hold_sweep_lock().await;
-            // Wakes at once on the request the second message made, settles,
-            // and its sweep waits on the lock.
-            let task = spawn_trigger_loop(&live, &sponsor, 50);
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            assert_eq!(sponsor.sweeps_completed(), 0, "the sweep is waiting");
+            let task = spawn_trigger_loop(&live, &sponsor, 10);
             live.sponsor_trigger.fire("NEWCOMER", "KEYNEWCOMER");
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            live.sponsor_trigger.fire("NEWCOMER", "KEYNEWCOMER");
+            // Past the settle: the triggered sweep is waiting on the lock.
+            until("the sweep to wait on the lock", || {
+                sponsor.sweeps_started() == 1
+            })
+            .await;
+            assert_eq!(sponsor.sweeps_completed(), 0);
+            live.send("SECONDNC", 2, ORDINARY, -2700, -2700).await;
+            live.sponsor_trigger.fire("SECONDNC", "KEYSECONDNC");
             drop(held);
-            until_sweeps(&sponsor, 2).await;
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            until_handled(&live.sponsor_trigger, 2).await;
+            task.abort();
+            let _ = task.await;
             assert_eq!(
                 sponsor.sweeps_completed(),
                 2,
                 "one sweep, then exactly one more"
             );
-            assert_eq!(live.sponsor_trigger.handled(), 2);
-            assert!(sponsor_calls(&live).is_empty(), "shadow mode");
-            task.abort();
+            assert!(
+                live.sponsor_trigger.take().is_empty(),
+                "no request left for a third"
+            );
+            assert!(sponsor_calls(&live).is_empty(), "the room is at the cap");
         }
 
         /// A request made during the settle delay is folded into the check
-        /// about to run (`SweepTrigger::take` consumes its stored permit), so
-        /// two requests close together make one check and one sweep.
+        /// about to run: `SweepTrigger::take` consumes its stored permit, so two
+        /// requests close together make one check and one sweep, and leave
+        /// nothing to wake the loop again.
         #[tokio::test]
         async fn a_request_during_the_settle_is_folded_in() {
             let mut live =
                 Live::scripted(&[("NEWCOMER", true)], &["allow:none", "allow:none"]).await;
             sponsorable_newcomer(&mut live);
-            shadow(&mut live);
             let sponsor = test_sponsor(&live);
             live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
             live.send("NEWCOMER", 2, ORDINARY, -2700, -2700).await;
             // Start from no request outstanding.
             assert!(!live.sponsor_trigger.take().is_empty());
-            let task = spawn_trigger_loop(&live, &sponsor, 400);
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let task = spawn_trigger_loop(&live, &sponsor, 1000);
             live.sponsor_trigger.fire("NEWCOMER", "KEYNEWCOMER");
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            until("the loop to wake", || live.sponsor_trigger.woken() == 1).await;
+            // Inside the settle delay.
             live.sponsor_trigger.fire("NEWCOMER", "KEYNEWCOMER");
             until_handled(&live.sponsor_trigger, 1).await;
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            assert_eq!(
-                live.sponsor_trigger.handled(),
-                1,
-                "the second request was folded in"
-            );
+            task.abort();
+            let _ = task.await;
             assert_eq!(sponsor.sweeps_completed(), 1);
+            assert_eq!(live.sponsor_trigger.woken(), 1);
+            assert!(
+                tokio::time::timeout(std::time::Duration::ZERO, live.sponsor_trigger.wait())
+                    .await
+                    .is_err(),
+                "the second request's permit was consumed with the first"
+            );
+        }
+
+        /// A refusal the sweep makes after reading the room writes nothing the
+        /// local check reads, so without a guard a qualified newcomer who keeps
+        /// posting would get sweep after sweep. In shadow mode no request is
+        /// made at all; with the room at the member cap one triggered sweep
+        /// runs, and the newcomer's later messages wait for the periodic sweep.
+        #[tokio::test]
+        async fn a_refused_qualified_newcomer_gets_at_most_one_triggered_sweep() {
+            // Shadow mode: the sweep would only audit, so nothing is asked.
+            let mut live = Live::scripted(
+                &[("NEWCOMER", true)],
+                &["allow:none", "allow:none", "allow:none", "allow:none"],
+            )
+            .await;
+            sponsorable_newcomer(&mut live);
+            shadow(&mut live);
+            for (n, at) in [(1, -2800), (2, -2700), (3, -2600), (4, -2500)] {
+                live.send("NEWCOMER", n, ORDINARY, at, at).await;
+            }
+            assert!(
+                live.sponsor_trigger.take().is_empty(),
+                "shadow mode asks nothing"
+            );
+
+            // At the member cap: one sweep, then nothing until a periodic one.
+            let mut live = Live::scripted(
+                &[("NEWCOMER", true)],
+                &[
+                    "allow:none",
+                    "allow:none",
+                    "allow:none",
+                    "allow:none",
+                    "allow:none",
+                ],
+            )
+            .await;
+            sponsorable_newcomer(&mut live);
+            live.tweak(|c| c.sponsor.member_cap_percent = 10);
+            let sponsor = test_sponsor(&live);
+            let task = spawn_trigger_loop(&live, &sponsor, 10);
+            live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
+            live.send("NEWCOMER", 2, ORDINARY, -2700, -2700).await;
+            until_handled(&live.sponsor_trigger, 1).await;
+            assert_eq!(
+                sponsor.sweeps_completed(),
+                1,
+                "the first qualifying message"
+            );
+            for (n, at) in [(3, -2600), (4, -2500)] {
+                live.send("NEWCOMER", n, ORDINARY, at, at).await;
+                until_handled(&live.sponsor_trigger, n as u64 - 1).await;
+            }
+            assert_eq!(sponsor.sweeps_completed(), 1, "later messages: no sweep");
+            // A periodic sweep (refused too, at the cap) clears the set: the
+            // next message is answered with a triggered sweep again.
+            sponsor
+                .sweep(
+                    &live.config,
+                    &live.state,
+                    &live.members,
+                    &RoomRoster::default(),
+                )
+                .await;
+            assert_eq!(sponsor.sweeps_completed(), 2);
+            live.send("NEWCOMER", 5, ORDINARY, -2400, -2400).await;
+            until_handled(&live.sponsor_trigger, 4).await;
+            assert_eq!(
+                sponsor.sweeps_completed(),
+                3,
+                "answered again after the refresh"
+            );
+            assert!(sponsor_calls(&live).is_empty(), "the room is at the cap");
             task.abort();
         }
 

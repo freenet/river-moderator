@@ -85,7 +85,11 @@ have earned it, silently: it never posts to the room about it.
   judgment reads only the bot's own records first, with no model call and no
   riverctl call; the room is read only when the member qualifies on them. A
   sweep started this way also runs the inviter alert and prunes old judgments,
-  as the refresh's sweep does.
+  as the refresh's sweep does. Only in enforce mode: in shadow mode the
+  refresh alone audits. A member that sweep did not sponsor (the room is at
+  the cap, say) is next checked at the refresh. So is a newcomer whose
+  messages qualify before `min_present_minutes` has passed, unless they post
+  another clean message after it has.
 - Criteria: present at least 30 minutes (`min_present_minutes`), where present
   means the time since the bot first saw a message from that key; at least 3
   messages the bot judged clean, over at least 2 distinct minutes; no flagged
