@@ -650,8 +650,9 @@ pub const ABSENCE_CONFIRM_SECONDS: i64 = 1800;
 /// spell ends. Elapsed time alone is not enough: a node restart produces one
 /// degraded read before it and one syncing read after it, however far apart.
 /// The reads counted are every full roster read, including the fresh ones
-/// taken to confirm a warning or at a deadline, not only the ten-minute
-/// refresh, so the count can reach this sooner than three refreshes. Ending a
+/// taken to confirm a warning or at a deadline, not only the read on each
+/// reader connect. A removal the room reports counts as all of them
+/// (`note_member_departed`). Ending a
 /// spell early only ever gives up evidence: a missed warning, never a ban.
 pub const ABSENCE_CONFIRM_READS: u32 = 3;
 

@@ -554,15 +554,15 @@ pub async fn init(config: &mut Config) -> Sponsor {
 }
 
 /// A request for a sponsor sweep, made when a message is judged clean so a
-/// newcomer who has met the criteria is sponsored within seconds rather than
-/// at the next ten-minute roster refresh.
+/// newcomer who has met the criteria is sponsored within seconds of the
+/// message that completes their record.
 ///
 /// `fire` never blocks and never awaits: it is called from message processing.
 /// Requests coalesce. Any number made while no sweep is waiting become ONE
 /// stored permit plus the set of members they named, so a burst of judgments
 /// is answered by one check (see `worth_a_sweep`) and at most one sweep. The
-/// sweep itself is the same `Sponsor::sweep` the refresh loop runs, with all of
-/// its checks.
+/// sweep itself is the same `Sponsor::sweep` the roster task runs on room
+/// changes, with all of its checks.
 #[derive(Clone, Default)]
 pub struct SweepTrigger(std::sync::Arc<TriggerInner>);
 
@@ -578,7 +578,8 @@ struct TriggerInner {
 }
 
 /// At most this many members wait on one trigger. Past it a request still
-/// wakes the loop but is not checked by name; the periodic sweep covers it.
+/// wakes the loop but is not checked by name; the loop's re-check of the
+/// roster's provisional members covers it.
 const MAX_TRIGGER_CANDIDATES: usize = 1024;
 
 impl SweepTrigger {
@@ -710,8 +711,8 @@ pub struct Sponsor {
     last_full_warning: Mutex<Option<DateTime<Utc>>>,
     consecutive_failures: std::sync::atomic::AtomicU32,
     rotation: std::sync::atomic::AtomicUsize,
-    /// Held for the whole of a sweep, so the periodic sweep and one triggered
-    /// by a judgment never run at the same time.
+    /// Held for the whole of a sweep, so a sweep the roster task runs and one
+    /// the trigger loop runs never run at the same time.
     sweep_lock: tokio::sync::Mutex<()>,
     /// Sweeps begun (waiting for the lock or running), for tests.
     sweeps_started: std::sync::atomic::AtomicU64,
@@ -790,7 +791,7 @@ impl Sponsor {
     /// regardless, since it reads the bot's own ban records. Never fails: an
     /// error is logged and means no sponsorship this pass.
     ///
-    /// `roster_hint` is the refresh loop's roster, used only for the alert when
+    /// `roster_hint` is the roster kept from room events, used only for the alert when
     /// a fresh read fails. Sponsorship reads its own fresh roster, so a member
     /// mid-ban is not judged on a roster minutes old.
     pub async fn sweep(
@@ -800,7 +801,7 @@ impl Sponsor {
         members: &MemberRegistry,
         roster_hint: &RoomRoster,
     ) {
-        // One sweep at a time: the periodic sweep and a triggered one wait for
+        // One sweep at a time: the roster task's sweep and a triggered one wait for
         // each other rather than reading the same evidence side by side.
         self.sweeps_started
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1821,7 +1822,7 @@ esac
         assert_eq!(rig.calls("member sponsor").len(), 1);
     }
 
-    /// The periodic sweep and a triggered one never run at once: a sweep
+    /// Two sweeps (the roster task's and a triggered one) never run at once: a sweep
     /// waits for the lock, and the two together sponsor a member once.
     #[tokio::test]
     async fn sweeps_are_serialized_and_two_at_once_sponsor_once() {

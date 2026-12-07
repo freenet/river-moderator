@@ -1312,7 +1312,7 @@ fn capability_message(config: &RiverConfig, capability: &Capability) -> Option<S
 
 /// Log the capability warning at error level. With `once_per_binary` it logs
 /// only the first time for a given riverctl binary (for the per-ban path);
-/// otherwise every call logs (startup and each roster refresh). Returns the
+/// otherwise every call logs (startup and each roster resync). Returns the
 /// warning text. Never fails.
 pub async fn warn_if_provisional_unsupported(
     config: &RiverConfig,

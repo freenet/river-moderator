@@ -103,7 +103,8 @@ pub async fn run_moderator(config: Config) -> Result<()> {
     // gateway unit is start ordering, not readiness, so on a host reboot this
     // call fails until the node's websocket answers -- and `?` here turned
     // that into a restart loop presenting as a silently unmoderated room.
-    // The refresh loop fills it in within a minute; until then nobody holds
+    // The reader's resync on connect fills it in, retrying until a read
+    // succeeds; until then nobody holds
     // deputy standing, which is the safe direction (less leniency, never a
     // wrongly-granted exemption).
     let snapshot = match crate::river_action::fetch_roster_snapshot(
@@ -3330,7 +3331,7 @@ async fn member_has_ban_claim(
     state.has_pending_ban(room_owner, member_id, target.verifying_key.as_deref())
 }
 
-/// At most this many members are re-banned per roster refresh.
+/// At most this many members are re-banned per pass.
 const MAX_REBANS_PER_SWEEP: usize = 10;
 
 /// A PROVISIONAL key the bot banned is listed in the room again: its ban fell
@@ -5929,8 +5930,8 @@ fn message_subject(message: &VerifiedMessage) -> &str {
 ///
 /// The cached roster is only a cheap first filter, run on every message. A hit
 /// is confirmed against a fresh read of the room before anyone is accused in
-/// public: the cache can be ten minutes old, and the earlier holder may have
-/// left or renamed since.
+/// public: the roster kept from room events can miss a change made while the
+/// stream was down, and the earlier holder may have left or renamed since.
 async fn check_impersonation(
     config: &Config,
     state: &ModerationState,
@@ -5954,8 +5955,8 @@ async fn check_impersonation(
     // `impersonation::SIGHTING_MAX_AGE_SECONDS`, can carry a restored original
     // time next to
     // the author's CURRENT name, which would backdate that name. Such messages
-    // record nothing; the roster reads, every ten minutes, record every member
-    // regardless. Any backdating that remains is under the ordering slack.
+    // record nothing; full roster reads (on every reader connect) and the
+    // room's join and rename events record members regardless. Any backdating that remains is under the ordering slack.
     let now = Utc::now();
     // See `impersonation::is_sighting`: a message without a nickname, an edit,
     // or one whose stored receive time is stale records nothing.
@@ -6198,7 +6199,7 @@ async fn impersonation_enforcement_loop(
 ///
 /// The member list is read FRESH from the room here, never from the cached
 /// roster: the question is whether the member has changed their name, and the
-/// cache can be ten minutes old. Renamed (to anything other than the name they
+/// roster kept from room events is only as current as the last event. Renamed (to anything other than the name they
 /// were warned about), gone from the room, or no earlier holder left ->
 /// retract the warning. Still using the warned name, which an earlier holder
 /// still uses -> ban, then retract the warning, which would otherwise reply to
@@ -6534,7 +6535,9 @@ async fn retract_impersonation_warning(config: &Config, pending: &PendingImperso
 
 /// Retract replies to every member the room records as banned.
 ///
-/// Runs after each roster refresh, and is the only way the moderator learns of
+/// Runs when a room event reports a ban (`ban_added`, or `member_removed` with
+/// reason `banned`) and after every reader (re)connect, and is the only way
+/// the moderator learns of
 /// a ban it did not perform itself (one made by hand with the owner key, say):
 /// River emits no delete event for the messages a ban sweeps away. It reads the
 /// room's ban list rather than inferring removal from absence in the member
@@ -8715,14 +8718,16 @@ fn low_severity_gate(state: &ModerationState, pending: &PendingLowSeverity) -> L
 /// file. Absence of evidence must not silently cancel moderation.
 ///
 /// KNOWN LIMIT, and it bounds how often this helps. The holding this reads is
-/// updated from two places: a per-message sighting when the member sends a fresh
-/// message, and a full roster read on a ten-minute cadence. The grace window is
-/// 60 seconds. So a member who fixes their name in the client and then SAYS
-/// something inside the window is seen and spared, while a member who fixes it
-/// silently is not, because the holding is still the pre-rename one when the
-/// preflight runs, and they are corrected for a name they no longer have.
+/// updated from three places: a per-message sighting when the member sends a
+/// fresh message, the room's `nickname_changed` event (recorded a few seconds
+/// after the rename reaches the stream), and a full roster read on every reader
+/// connect. The grace window is 60 seconds. So a member who fixes their name
+/// and then SAYS something inside the window is seen and spared, and so,
+/// usually, is one who fixes it silently, once the rename event lands. One who
+/// renames while the stream is down, or whose rename the stream delivers after
+/// the preflight, is still corrected for a name they no longer have.
 ///
-/// That is the same symptom surviving for the silent-rename path. It is not
+/// That is the same symptom surviving for the late-rename path. It is not
 /// closed here because closing it means a live per-member roster read at the
 /// moment of posting, which is a different change with its own failure mode, and
 /// because the partial fix is strictly better than the status quo rather than a

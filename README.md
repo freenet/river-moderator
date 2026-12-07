@@ -21,9 +21,11 @@ the service's own credential.
 ## Getting started
 
 1. Build: `cargo build --release` (binary at `target/release/river-moderator`).
-2. Install `riverctl` 0.2.32 or newer: the moderator needs the
+2. Install `riverctl` 0.2.34 or newer: the moderator needs the
    `author_verifying_key` and `invited_by_verifying_key` fields and the
-   mention spans in riverctl's JSON output, which older releases do not emit.
+   mention spans in riverctl's JSON output, and the room events of
+   `message stream --events` (see "riverctl version"), which older releases
+   do not emit. The service refuses to start with an older riverctl.
    Give the moderator its own ordinary River identity (a member of the room,
    not its owner).
 3. Start from `config.example.toml`; the `[audit]` and `[policy]` tables have no
@@ -67,6 +69,31 @@ for a public action.
 
 ## riverctl version
 
+The moderator keeps the room's roster from room events rather than by polling
+`member list`. Its reader runs `riverctl message stream --events
+messages,reactions,deletes,members,bans,nicknames,config` (riverctl 0.2.34 or
+later), reads the member list in full on every (re)connect, and applies
+`member_added`, `member_removed`, `ban_added`, `ban_removed`,
+`nickname_changed` and `config_changed` to it. Each change runs only the passes
+it can affect: a ban (or a removal by a ban) reads the ban list and retracts
+replies to the banned member; a join or a fallen-off ban runs the re-ban pass; a
+removal, a ban or a `max_members` change runs a sponsor sweep; a join or rename
+updates the name registry. The kinds are listed explicitly, never `all`, so a
+later riverctl cannot add event types the parser rejects. With an older riverctl
+the service stops at startup with the version it needs: there is no polling
+fallback. Install riverctl 0.2.34 before this moderator, and roll the moderator
+back before riverctl.
+
+Known gap: no stream event reports a change of deputy grants, so deputy
+standing is read only on each reader (re)connect.
+
+Two things still run on a clock, and neither reads the room: name notices
+expire six hours after posting, and a member the room reported as removed loses
+their claim to their name once 30 minutes pass without their return. The
+sponsor loop also re-checks the roster's provisional members against the bot's
+own records every five minutes, because a member can come to qualify by time
+alone (`min_present_minutes`); the room is read only when one qualifies.
+
 The reader needs a riverctl whose message JSON includes `mentions` (with `name_source`), from the riverctl release containing river#1151. With an older riverctl the fix is inactive: the deterministic rules judge message text unmasked (see `docs/THREAT_MODEL.md`).
 
 ## Automatic sponsorship
@@ -80,16 +107,18 @@ have earned it, silently: it never posts to the room about it.
   never the room owner key, so every member it sponsors has one inviter.
 - When it checks: a couple of seconds after a message is judged clean, if that
   judgment leaves its author meeting the criteria on the bot's own records, and
-  again at each ten-minute roster refresh. So a newcomer is sponsored as soon
+  again at each room change that can alter the answer (a member leaving, a
+  ban, a `max_members` change) and at the five-minute local re-check
+  described under "riverctl version". So a newcomer is sponsored as soon
   as the message that completes their record is judged. The check after a
   judgment reads only the bot's own records first, with no model call and no
   riverctl call; the room is read only when the member qualifies on them. A
-  sweep started this way also runs the inviter alert and prunes old judgments,
-  as the refresh's sweep does. Only in enforce mode: in shadow mode the
-  refresh alone audits. A member that sweep did not sponsor (the room is at
-  the cap, say) is next checked at the refresh. So is a newcomer whose
-  messages qualify before `min_present_minutes` has passed, unless they post
-  another clean message after it has.
+  sweep started this way also runs the inviter alert and prunes old judgments.
+  Only in enforce mode: in shadow mode the re-check audits each qualifying
+  member once. A member that sweep did not sponsor (the room is at the cap,
+  say) is next swept after a room change runs a sweep, or an hour later. A
+  newcomer whose messages qualify before `min_present_minutes` has passed is
+  found by the re-check once it has.
 - Criteria: present at least 30 minutes (`min_present_minutes`), where present
   means the time since the bot first saw a message from that key; at least 3
   messages the bot judged clean, over at least 2 distinct minutes; no flagged
@@ -224,7 +253,7 @@ The moderator's nudges and warnings are retracted when the message they answer
 is deleted, and when its author is banned. A ban emits no delete event for the
 messages it sweeps, so bans the moderator performs retract at once, and any
 other ban (for example one made by hand with the owner key) is read from the
-room's ban list after the next ten-minute roster refresh. See
+room's ban list as soon as the stream reports the ban. See
 `docs/THREAT_MODEL.md`, "Retraction of the moderator's replies".
 
 For high-volume rooms, ordinary messages are recorded without a provider call.

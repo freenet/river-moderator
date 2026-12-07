@@ -638,7 +638,8 @@ moderator retracts:
   ban emits no delete event for the messages it sweeps, so bans the moderator
   performs retract immediately, and other bans (for example one made by hand
   with the owner key) are read from the room's ban list (`riverctl debug
-  bans`) after each ten-minute roster refresh. Only bans riverctl reports as
+  bans`) when the stream reports a ban (`ban_added`, or `member_removed`
+  with reason `banned`) and after every reader (re)connect. Only bans riverctl reports as
   `enforcing` or `undetermined`, on members the member list no longer shows,
   count; `inert`, missing or unknown values never do. Absence
   from the member list alone is deliberately NOT used: a partial or stale
@@ -658,10 +659,14 @@ Limits. None of them removes a reply that should stay:
   return the reply's ID, have no stored ID and are not retracted;
 - riverctl does not replay deletions after a reconnect, so a target deleted
   while the reader was stalled is never seen as deleted;
-- the first ban-list read happens at the first roster refresh, ten minutes
-  after the service starts;
+- a ban made while the reader was disconnected is seen only by the ban-list
+  read that follows the reconnect. The reconnect's member-list read runs a few
+  seconds after the new stream starts; if the stream reads its starting state
+  later than that (a slow node), a ban landing between the two reads is not
+  acted on until the next ban event or reconnect;
 - a reply that was still being classified or sent when its target's author
-  was banned is retracted at the next ban-list read, not at once;
+  was banned is retracted at the next ban-list read (the next ban event or
+  reconnect), not at once;
 - a same-name notice can be sent for deletion twice when a ban sweep and that
   notice's own deadline step overlap; the second call acts on a notice that is
   already gone, and nothing is restored.
