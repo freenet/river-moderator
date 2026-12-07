@@ -556,6 +556,29 @@ impl RosterSnapshot {
         sorted(&self.rows) == sorted(&other.rows)
     }
 
+    /// Take deputy grants, and nothing else, from a fresh read: each row
+    /// listed in both gets the fresh row's `deputized_by`. Rows, nicknames,
+    /// classes and inviters stay as events left them. Returns whether any
+    /// grant changed. Used only by the deputy re-read stopgap.
+    pub fn refresh_deputies(&mut self, fresh: &Self) -> bool {
+        let mut changed = false;
+        for row in &mut self.rows {
+            let Some(listed) = fresh.rows.iter().find(|candidate| {
+                candidate.verifying_key.is_some()
+                    && candidate.verifying_key == row.verifying_key
+                    && candidate.provisional == row.provisional
+                    && candidate.member_id == row.member_id
+            }) else {
+                continue;
+            };
+            if listed.deputized_by != row.deputized_by {
+                row.deputized_by = listed.deputized_by.clone();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Whether the snapshot holds this key, listed or held back.
     pub fn holds_key(&self, key: &str) -> bool {
         self.rows

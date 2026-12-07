@@ -153,6 +153,14 @@ impl RoomChange {
 /// new kinds into skipped-event alarms.
 pub const STREAM_EVENT_KINDS: &str = "messages,reactions,deletes,members,bans,nicknames,config";
 
+/// Whether the stream reports deputy grants. riverctl 0.2.34 has no such kind,
+/// so `runtime::DEPUTY_REREAD_STOPGAP` re-reads them on a timer; adding a
+/// `deputies` kind to `STREAM_EVENT_KINDS` (with the riverctl that emits it)
+/// turns that timer off.
+pub fn streams_deputies() -> bool {
+    STREAM_EVENT_KINDS.split(',').any(|kind| kind == "deputies")
+}
+
 /// The first riverctl whose `message stream` takes `--events` (river#1179).
 pub const MIN_EVENTS_RIVERCTL: (u64, u64, u64) = (0, 2, 34);
 

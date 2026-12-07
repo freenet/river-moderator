@@ -88,13 +88,17 @@ the service stops at startup with the version it needs: there is no polling
 fallback. Install riverctl 0.2.34 before this moderator, and roll the moderator
 back before riverctl.
 
-Known gap: no stream event reports a change of deputy grants. A grant made is
-seen only at the next reader (re)connect; a grant by a member who leaves stops
-counting as soon as the removal is reported, as it does in River. With an old
+Known gap: no stream event reports a change of deputy grants. Until riverctl
+emits a `deputies` event kind, a temporary stopgap re-reads `member list` every
+ten minutes (as the old poll did) and takes deputy standing alone from it, so a
+revoked deputy loses the deputy exemptions within ten minutes. It turns itself
+off once `deputies` is added to the reader's event kinds. A grant by a member
+who leaves stops counting as soon as the removal is reported, as it does in
+River. With an old
 riverctl the service refuses to start; a riverctl whose version cannot be read
 also stops startup, but not a later reconnect.
 
-Two things still run on a clock, and neither reads the room: name notices
+Besides that stopgap, two things run on a clock, and neither reads the room: name notices
 expire six hours after posting, and a member the room reported as removed loses
 their claim to their name once 30 minutes pass without their return. The
 sponsor loop also re-checks the roster's provisional members against the bot's

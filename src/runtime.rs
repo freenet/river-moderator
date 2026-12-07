@@ -168,6 +168,9 @@ pub async fn run_moderator(config: Config) -> Result<()> {
             retry_max: RESYNC_RETRY_MAX,
             confirm_after: RESYNC_CONFIRM_AFTER,
             sweep_min_interval: SWEEP_MIN_INTERVAL,
+            // TEMPORARY STOPGAP: see `DEPUTY_REREAD_STOPGAP`.
+            deputy_reread: (!crate::river_stream::streams_deputies())
+                .then_some(DEPUTY_REREAD_STOPGAP),
         };
         tokio::spawn(async move { roster_task.run(roster_receiver, snapshot).await });
     }
@@ -1316,13 +1319,29 @@ struct RosterEvents {
     retry_max: std::time::Duration,
     confirm_after: std::time::Duration,
     sweep_min_interval: std::time::Duration,
+    /// The deputy re-read stopgap's interval, or `None` when the stream
+    /// reports deputy grants (see `DEPUTY_REREAD_STOPGAP`).
+    deputy_reread: Option<std::time::Duration>,
 }
 
 /// A timer the roster task is waiting on.
 enum RosterTimer {
     Retry,
     Confirm,
+    Deputies,
 }
+
+/// TEMPORARY STOPGAP, remove once riverctl emits a `deputies` event kind (and
+/// it is added to `river_stream::STREAM_EVENT_KINDS`, which stops this timer).
+///
+/// No room event reports a deputy grant made or revoked, so without this a
+/// revoked deputy would keep the deputy exemptions until the reader next
+/// reconnects, which in a busy room can be days. The old roster poll re-read
+/// grants every ten minutes; this re-reads them at the same interval, so
+/// nothing is worse than before. It reads `member list` (the only source of
+/// grants) and takes ONLY deputy standing from it (`refresh_deputies`): no
+/// pass runs and no other roster field changes.
+const DEPUTY_REREAD_STOPGAP: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl RosterEvents {
     async fn run(
@@ -1350,12 +1369,20 @@ impl RosterEvents {
         // keep being applied to the last good roster meanwhile.
         let mut retry: Option<(tokio::time::Instant, std::time::Duration)> = None;
         let mut confirm_at: Option<tokio::time::Instant> = None;
+        let mut deputies_at = self
+            .deputy_reread
+            .map(|every| tokio::time::Instant::now() + every);
         loop {
-            let timer = match (retry, confirm_at) {
-                (Some((at, _)), _) => Some((at, RosterTimer::Retry)),
-                (None, Some(at)) => Some((at, RosterTimer::Confirm)),
-                (None, None) => None,
-            };
+            let timer = [
+                retry.map(|(at, _)| (at, RosterTimer::Retry)),
+                confirm_at
+                    .filter(|_| retry.is_none())
+                    .map(|at| (at, RosterTimer::Confirm)),
+                deputies_at.map(|at| (at, RosterTimer::Deputies)),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(at, _)| *at);
             let first = match timer {
                 Some((at, kind)) => tokio::select! {
                     input = inputs.recv() => input.map(Ok),
@@ -1372,6 +1399,13 @@ impl RosterEvents {
                 Err(RosterTimer::Confirm) => {
                     confirm_at = None;
                     confirming = true;
+                }
+                Err(RosterTimer::Deputies) => {
+                    deputies_at = self
+                        .deputy_reread
+                        .map(|every| tokio::time::Instant::now() + every);
+                    self.reread_deputies(&mut snapshot).await;
+                    continue;
                 }
             }
             let deadline = tokio::time::Instant::now() + self.settle;
@@ -1430,6 +1464,45 @@ impl RosterEvents {
         // Let the passes already asked for finish.
         drop(wake);
         let _ = runner.await;
+    }
+
+    /// The deputy re-read stopgap (`DEPUTY_REREAD_STOPGAP`): read the room
+    /// and take deputy standing from it, and nothing else. The shared roster
+    /// gets only its `deputies` and `deputy_keys` replaced. A failed read is
+    /// logged and left to the next tick.
+    async fn reread_deputies(&self, snapshot: &mut crate::river_action::RosterSnapshot) {
+        let fresh = match crate::river_action::fetch_roster_snapshot(
+            &self.config.river,
+            &self.config.room.owner_verifying_key,
+        )
+        .await
+        {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "deputy re-read failed; trying again at the next tick"
+                );
+                return;
+            }
+        };
+        if !snapshot.refresh_deputies(&fresh) {
+            return;
+        }
+        let derived = snapshot.roster();
+        let mut guard = self.roster.write().await;
+        tracing::info!(
+            was = guard.deputies.len(),
+            now = derived.deputies.len(),
+            "deputy standing changed (deputy re-read stopgap)"
+        );
+        guard.deputies = derived.deputies;
+        guard.deputy_keys = derived.deputy_keys;
+        drop(guard);
+        crate::river_action::forget_cached_roster(
+            &self.config.river,
+            &self.config.room.owner_verifying_key,
+        );
     }
 
     /// Apply a batch in order. A resync replaces the rows with a fresh read,
@@ -17826,6 +17899,7 @@ esac
                     sponsor,
                     std::time::Duration::from_secs(3600),
                     std::time::Duration::ZERO,
+                    None,
                 )
                 .await
             }
@@ -17835,6 +17909,7 @@ esac
                 sponsor: Option<Arc<crate::sponsor::Sponsor>>,
                 confirm_after: std::time::Duration,
                 sweep_min_interval: std::time::Duration,
+                deputy_reread: Option<std::time::Duration>,
             ) -> Events {
                 let live = Live::new(members, false).await;
                 let (inputs, receiver) = mpsc::unbounded_channel();
@@ -17850,6 +17925,7 @@ esac
                         retry_max: std::time::Duration::from_millis(200),
                         confirm_after,
                         sweep_min_interval,
+                        deputy_reread,
                     }
                     .run(receiver, crate::river_action::RosterSnapshot::default()),
                 );
@@ -18194,6 +18270,7 @@ esac
                     Some(sponsor.clone()),
                     std::time::Duration::from_secs(3600),
                     std::time::Duration::from_secs(4),
+                    None,
                 )
                 .await;
                 let until_sweeps = |n: u64| {
@@ -18238,6 +18315,7 @@ esac
                     None,
                     std::time::Duration::from_millis(400),
                     std::time::Duration::ZERO,
+                    None,
                 )
                 .await;
                 events.resync();
@@ -18270,6 +18348,7 @@ esac
                     None,
                     std::time::Duration::from_millis(1500),
                     std::time::Duration::ZERO,
+                    None,
                 )
                 .await;
                 events.set_rows(rows(&[("FULLAAAA", false)]));
@@ -18341,6 +18420,76 @@ esac
                     },
                 );
                 assert!(listed.reban);
+            }
+
+            /// TEMPORARY STOPGAP (`DEPUTY_REREAD_STOPGAP`): with no deputy
+            /// events, grants are re-read on a timer, and the re-read takes
+            /// deputy standing only. A grant revoked is dropped, one made is
+            /// picked up, and a join or rename in the same read is left to its
+            /// own event.
+            #[tokio::test]
+            async fn the_deputy_reread_stopgap_takes_only_deputy_standing() {
+                let events = events_tuned(
+                    &[("FULLAAAA", false)],
+                    None,
+                    std::time::Duration::from_secs(3600),
+                    std::time::Duration::ZERO,
+                    Some(std::time::Duration::from_millis(400)),
+                )
+                .await;
+                let row = |id: &str, nickname: &str, deputized_by: &[&str]| {
+                    serde_json::json!({"member_id": id, "nickname": nickname,
+                        "deputized_by": deputized_by, "provisional": false,
+                        "verifying_key": format!("KEY{id}"), "invited_by": "OWNER001",
+                        "invited_by_verifying_key": "KEYOWNER001"})
+                };
+                events.set_rows(serde_json::json!([
+                    row("DEPUTYAA", "DEPUTYAA", &["OWNER001"]),
+                    row("FULLAAAA", "FULLAAAA", &[]),
+                ]));
+                events.resync();
+                events
+                    .until("the resync", |_, r| r.deputies.contains("DEPUTYAA"))
+                    .await;
+                let reads = events.calls("member list");
+                // Revoked from DEPUTYAA, granted to FULLAAAA; meanwhile a join
+                // and a rename no event has reported yet.
+                events.set_rows(serde_json::json!([
+                    row("DEPUTYAA", "DEPUTYAA", &[]),
+                    row("FULLAAAA", "Renamed", &["OWNER001"]),
+                    row("LATEBBBB", "LATEBBBB", &[]),
+                ]));
+                events
+                    .until("the re-read", |_, r| {
+                        !r.deputies.contains("DEPUTYAA") && r.deputies.contains("FULLAAAA")
+                    })
+                    .await;
+                assert!(events.calls("member list") > reads);
+                let roster = events.live.roster.read().await.clone();
+                assert!(roster.deputy_keys.contains("KEYFULLAAAA"));
+                assert!(!roster.deputy_keys.contains("KEYDEPUTYAA"));
+                assert!(
+                    !roster.label_of_key.contains_key("KEYLATEBBBB"),
+                    "no join taken"
+                );
+                assert!(
+                    roster
+                        .nicknames
+                        .contains(&("FULLAAAA".into(), "FULLAAAA".into())),
+                    "no rename taken"
+                );
+            }
+
+            /// The stopgap's switch: off exactly when the stream reports
+            /// deputy grants.
+            #[test]
+            fn the_deputy_reread_runs_while_the_stream_lacks_deputies() {
+                assert!(!crate::river_stream::streams_deputies());
+                let code = squashed_code_only();
+                assert!(code.contains(
+                    "deputy_reread:(!crate::river_stream::streams_deputies()).then_some(DEPUTY_REREAD_STOPGAP),"
+                ));
+                assert_eq!(DEPUTY_REREAD_STOPGAP, std::time::Duration::from_secs(600));
             }
 
             /// A rename of a key the roster never saw join means it missed a
