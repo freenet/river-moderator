@@ -164,13 +164,23 @@ pub const MIN_EVENTS_RIVERCTL: (u64, u64, u64) = (0, 2, 34);
 /// reader would exit on every connect. Failing at startup puts the problem in
 /// front of whoever installed the binary, at the moment they installed it.
 ///
-/// Only a version READ as too old fails (with a `RoomEventsUnsupported`
-/// alarm). A version that cannot be read is not evidence either way: it is
-/// logged and the reader goes ahead, and a riverctl that really lacks the flag
-/// then fails on its own at connect.
-pub async fn ensure_stream_events_supported(config: &RiverConfig) -> Result<()> {
+/// A version read as too old fails, with a `RoomEventsUnsupported` alarm. A
+/// version that cannot be read fails at startup (`unreadable_ok` false: a
+/// wrong path or a broken binary belongs in front of whoever installed it),
+/// but not at a reconnect (`unreadable_ok` true), where one failed exec is
+/// not evidence the binary changed; the stream then fails on its own if it
+/// must.
+pub async fn ensure_stream_events_supported(
+    config: &RiverConfig,
+    unreadable_ok: bool,
+) -> Result<()> {
     let version = match crate::river_action::riverctl_version(config).await {
         Ok(version) => version,
+        Err(error) if !unreadable_ok => {
+            return Err(error.context(
+                "cannot read the riverctl version to check for `message stream --events`",
+            ));
+        }
         Err(error) => {
             tracing::warn!(
                 error = %format!("{error:#}"),
@@ -825,7 +835,7 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            let result = ensure_stream_events_supported(&config).await;
+            let result = ensure_stream_events_supported(&config, false).await;
             assert_eq!(result.is_ok(), ok, "{version}: {result:?}");
             if let Err(error) = result {
                 assert!(format!("{error:#}").contains("0.2.34"), "{error:#}");
@@ -833,8 +843,8 @@ mod tests {
         }
     }
 
-    /// A version that cannot be read is not proof of an old riverctl: the
-    /// check lets it through (the stream then fails on its own if it must).
+    /// A version that cannot be read stops startup, but not a reconnect,
+    /// where it is not proof of an old riverctl.
     #[tokio::test]
     async fn the_events_check_lets_an_unreadable_version_through() {
         let mut config = crate::config::Config::load(std::path::Path::new(concat!(
@@ -844,7 +854,10 @@ mod tests {
         .unwrap()
         .river;
         config.riverctl_path = std::path::PathBuf::from("/nonexistent/riverctl");
-        assert!(ensure_stream_events_supported(&config).await.is_ok());
+        assert!(ensure_stream_events_supported(&config, true).await.is_ok());
+        assert!(ensure_stream_events_supported(&config, false)
+            .await
+            .is_err());
     }
 
     /// A room change that cannot be read is marked, so the reader resyncs

@@ -90,7 +90,9 @@ back before riverctl.
 
 Known gap: no stream event reports a change of deputy grants. A grant made is
 seen only at the next reader (re)connect; a grant by a member who leaves stops
-counting as soon as the removal is reported.
+counting as soon as the removal is reported, as it does in River. With an old
+riverctl the service refuses to start; a riverctl whose version cannot be read
+also stops startup, but not a later reconnect.
 
 Two things still run on a clock, and neither reads the room: name notices
 expire six hours after posting, and a member the room reported as removed loses

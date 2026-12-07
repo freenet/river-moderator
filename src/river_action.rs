@@ -508,6 +508,11 @@ pub struct RosterApplied {
     /// A row was added, removed or had its nickname, class or deputy
     /// grants changed.
     pub changed: bool,
+    /// A member held back for want of a nickname record is now listed.
+    pub listed: bool,
+    /// The event names a key the snapshot does not hold at all (a rename of
+    /// someone it never saw join): it is missing a change, so read the room.
+    pub unknown_member: bool,
 }
 
 impl RosterSnapshot {
@@ -525,19 +530,55 @@ impl RosterSnapshot {
         roster_from(&self.rows)
     }
 
+    /// Whether `other` lists the same members with the same details, in any
+    /// order. Rows applied from events go to the end, where a fresh read has
+    /// River's own order, so plain equality would call a reordering a change.
+    /// Held-back members are left out: a fresh read never has any.
+    pub fn same_rows(&self, other: &Self) -> bool {
+        fn sorted(rows: &[ListedMember]) -> Vec<ListedMember> {
+            let mut rows: Vec<ListedMember> = rows
+                .iter()
+                .cloned()
+                .map(|mut row| {
+                    row.deputized_by.sort();
+                    row
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                (&a.verifying_key, a.provisional, &a.member_id).cmp(&(
+                    &b.verifying_key,
+                    b.provisional,
+                    &b.member_id,
+                ))
+            });
+            rows
+        }
+        sorted(&self.rows) == sorted(&other.rows)
+    }
+
+    /// Whether the snapshot holds this key, listed or held back.
+    pub fn holds_key(&self, key: &str) -> bool {
+        self.rows
+            .iter()
+            .chain(&self.unlisted)
+            .any(|row| row.verifying_key.as_deref() == Some(key))
+    }
+
     /// Apply one room event, as `member list` would show it after the change.
     ///
     /// Rows are matched by full key, never by the 40-bit label. What an event
     /// does not carry is kept from the existing row. No stream event reports
     /// deputy grants, so `deputized_by` changes in one direction only: a
-    /// member who leaves is struck from every row's `deputized_by`, so a grant
-    /// they made stops counting at once (the safe direction: a grant River
-    /// still honours comes back at the next full read). A grant MADE is seen
-    /// only at the next full read. Ban and configuration events change no row:
-    /// a ban that removes someone also produces `member_removed`.
+    /// member who leaves is struck from every row's `deputized_by`, as River
+    /// does (grants live in the granter's `member_info` record, which goes
+    /// when they leave). A grant MADE is seen only at the next full read. Ban
+    /// and configuration events change no row: a ban that removes someone
+    /// also produces `member_removed`.
     pub fn apply(&mut self, change: &crate::river_stream::RoomChange) -> RosterApplied {
         use crate::river_stream::{JoinMethod, RoomChange};
         let before = self.rows.clone();
+        let mut listed = false;
+        let mut unknown_member = false;
         match change {
             RoomChange::MemberAdded {
                 member,
@@ -587,8 +628,10 @@ impl RosterSnapshot {
                         .flatten(),
                 };
                 // An invited member with no nickname record is not in
-                // `member list` yet. A provisional member is listed either way.
-                if !provisional && nickname.is_none() && kept_nickname.is_none() {
+                // `member list` yet. A provisional member is listed either
+                // way, and a sponsored one already had a record as a
+                // provisional member.
+                if *how == JoinMethod::Invited && nickname.is_none() && kept_nickname.is_none() {
                     self.unlisted.push(row);
                 } else {
                     self.rows.push(row);
@@ -606,13 +649,14 @@ impl RosterSnapshot {
                 });
                 self.unlisted
                     .retain(|row| row.verifying_key.as_deref() != Some(key));
-                // Still listed under another row of the same key (a provisional
-                // row of a full member): their grants stand.
-                let still_listed = self
+                // Grants are recorded by label. Another full member listed
+                // under the same label (a 40-bit collision) could be the
+                // granter: leave them for the next full read.
+                let label_still_listed = self
                     .rows
                     .iter()
-                    .any(|row| row.verifying_key.as_deref() == Some(key) && !row.provisional);
-                if !still_listed && !*provisional {
+                    .any(|row| row.member_id == *member && !row.provisional);
+                if !*provisional && !label_still_listed {
                     for row in &mut self.rows {
                         row.deputized_by.retain(|deputizer| deputizer != member);
                     }
@@ -623,9 +667,11 @@ impl RosterSnapshot {
                 nickname,
                 ..
             } => {
+                let mut held = false;
                 for row in &mut self.rows {
                     if row.verifying_key.as_deref() == Some(key.as_str()) {
                         row.nickname = nickname.clone();
+                        held = true;
                     }
                 }
                 // The nickname record arrived: the member is now listed.
@@ -637,6 +683,9 @@ impl RosterSnapshot {
                     let mut row = self.unlisted.remove(index);
                     row.nickname = nickname.clone();
                     self.rows.push(row);
+                    listed = true;
+                } else if !held {
+                    unknown_member = true;
                 }
             }
             // No key: the label alone could name another member. Left to the
@@ -651,6 +700,8 @@ impl RosterSnapshot {
         }
         RosterApplied {
             changed: self.rows != before,
+            listed,
+            unknown_member,
         }
     }
 }
@@ -2424,11 +2475,11 @@ mod tests {
                 ))
                 .changed);
             assert!(!snapshot.roster().label_of_key.contains_key("KEYQUIET"));
-            assert!(snapshot
-                .apply(&change(
-                    r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":null,"nickname":"Quiet"}"#,
-                ))
-                .changed);
+            assert!(snapshot.holds_key("KEYQUIET"));
+            let applied = snapshot.apply(&change(
+                r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":null,"nickname":"Quiet"}"#,
+            ));
+            assert!(applied.changed && applied.listed && !applied.unknown_member);
             let roster = snapshot.roster();
             assert_eq!(
                 roster.label_of_key.get("KEYQUIET").map(String::as_str),
@@ -2454,6 +2505,11 @@ mod tests {
                 r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":null,"nickname":"Quiet"}"#,
             ));
             assert_eq!(other, listed());
+            // ...and the rename of a member it no longer holds says so.
+            let unknown = other.apply(&change(
+                r#"{"type":"nickname_changed","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","previous_nickname":"Quiet","nickname":"Again"}"#,
+            ));
+            assert!(unknown.unknown_member && !unknown.changed);
             // Provisional with no nickname: listed at once.
             let mut pow = listed();
             assert!(pow
@@ -2461,6 +2517,24 @@ mod tests {
                     r#"{"type":"member_added","room":"O","member":"POWCCCCC","member_verifying_key":"KEYPOW","nickname":null,"how":"proof_of_work","provisional":true,"invited_by":null,"invited_by_verifying_key":null}"#,
                 ))
                 .changed);
+        }
+
+        /// The confirming read compares members, not row order.
+        #[test]
+        fn same_rows_ignores_order_and_held_back_joins() {
+            let a = listed();
+            let mut reversed = a.clone();
+            reversed.rows.reverse();
+            assert_ne!(a, reversed);
+            assert!(a.same_rows(&reversed));
+            let mut held = a.clone();
+            held.apply(&change(
+                r#"{"type":"member_added","room":"O","member":"QUIETAAA","member_verifying_key":"KEYQUIET","nickname":null,"how":"invited","provisional":false,"invited_by":"FULLAAAA","invited_by_verifying_key":"KEYFULL"}"#,
+            ));
+            assert!(held.same_rows(&a));
+            let mut renamed = a.clone();
+            renamed.rows[0].nickname = "Else".into();
+            assert!(!renamed.same_rows(&a));
         }
 
         /// A deputizer who leaves takes their grants with them at once (the

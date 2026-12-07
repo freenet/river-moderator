@@ -125,6 +125,9 @@ pub enum AlarmKind {
     /// Reloading the roster after the reader (re)connected failed. Room events
     /// are applied to the last good roster until a retry succeeds.
     RosterResyncFailed,
+    /// The task that runs the room-change passes (retraction, re-ban, sponsor
+    /// sweep) stopped, most likely on a panic. It is restarted.
+    RosterPassesStopped,
 }
 
 #[derive(Default)]
