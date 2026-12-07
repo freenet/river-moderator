@@ -5758,6 +5758,63 @@ mod tests {
             .collect()
     }
 
+    /// A removal the room reported starts the absence with the full count of
+    /// misses, so the spell ends `ABSENCE_CONFIRM_SECONDS` later on the clock
+    /// (`confirm_departures`) without waiting for more full reads, and not
+    /// before. A sighting in between (the member came back) keeps it.
+    #[test]
+    fn a_reported_departure_ends_the_spell_after_the_confirm_time() {
+        let dir = tempdir().unwrap();
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        let t = |seconds: i64| at(0) + Duration::seconds(seconds);
+        let name = |index: usize| {
+            state
+                .nickname_holding("room", &format!("M{index}"))
+                .unwrap()
+                .unwrap()
+                .comparable
+        };
+        state
+            .observe_nicknames("room", &roster_of(3), t(0), true)
+            .unwrap();
+        assert!(state.note_member_departed("room", "M1", t(100)).unwrap());
+        assert!(state.note_member_departed("room", "M2", t(100)).unwrap());
+        assert!(!state
+            .note_member_departed("room", "NOBODY", t(100))
+            .unwrap());
+        // A second report does not restart the clock.
+        state.note_member_departed("room", "M1", t(500)).unwrap();
+        assert_eq!(
+            state
+                .confirm_departures("room", t(100 + ABSENCE_CONFIRM_SECONDS - 1))
+                .unwrap(),
+            0
+        );
+        assert_eq!(name(1), "name1", "not yet");
+        // M2 is seen again (a member_added and its nickname, or a message).
+        state
+            .observe_nicknames("room", &roster_of(3)[2..], t(200), false)
+            .unwrap();
+        assert_eq!(
+            state
+                .confirm_departures("room", t(100 + ABSENCE_CONFIRM_SECONDS))
+                .unwrap(),
+            1
+        );
+        assert_eq!(name(1), "", "the departed member's claim has ended");
+        let ended = state.nickname_holding("room", "M1").unwrap().unwrap();
+        assert_eq!(ended.last_seen, t(0), "last seen when really seen");
+        assert_eq!(name(2), "name2", "back in time: kept");
+        assert_eq!(name(0), "name0", "never reported: untouched");
+        assert_eq!(
+            state
+                .confirm_departures("room", t(100 + 2 * ABSENCE_CONFIRM_SECONDS))
+                .unwrap(),
+            0,
+            "an ended spell is not ended again"
+        );
+    }
+
     /// Two missed reads never end a spell, however far apart: a node restart
     /// produces exactly one degraded read before it and one after.
     #[test]

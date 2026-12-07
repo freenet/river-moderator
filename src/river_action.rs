@@ -885,9 +885,9 @@ fn roster_key(config: &RiverConfig, room_owner: &str) -> String {
     )
 }
 
-/// Drop this room's cached roster so the next read is fresh. Used by tests;
-/// no cfg attribute, because other tests cut this file's production section at
-/// the first such attribute.
+/// Drop this room's cached roster so the next read is fresh. The roster task
+/// calls it when a room event changes the roster, since the cache then
+/// predates the change.
 #[doc(hidden)]
 pub fn forget_cached_roster(config: &RiverConfig, room_owner: &str) {
     if let Ok(mut cache) = ROSTER_CACHE.lock() {
@@ -2247,6 +2247,175 @@ fn validate_secret_file(path: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod roster_events {
+        use super::*;
+        use crate::river_stream::{parse_event, RoomChange, RoomEvent};
+
+        /// A `member list` read: an owner-invited deputy, a full member and a
+        /// provisional one.
+        fn listed() -> RosterSnapshot {
+            RosterSnapshot::from_member_list(
+                br#"[
+                {"member_id":"DEPUTYAA","nickname":"Dep","deputized_by":["OWNER001"],"provisional":false,"verifying_key":"KEYDEP","invited_by":"OWNER001","invited_by_verifying_key":"KEYOWNER"},
+                {"member_id":"FULLAAAA","nickname":"Full","deputized_by":[],"provisional":false,"verifying_key":"KEYFULL","invited_by":"DEPUTYAA","invited_by_verifying_key":"KEYDEP"},
+                {"member_id":"PROVAAAA","nickname":"Prov","deputized_by":[],"provisional":true,"verifying_key":"KEYPROV"}
+            ]"#,
+            )
+            .unwrap()
+        }
+
+        fn change(json: &str) -> RoomChange {
+            match parse_event(json.as_bytes(), chrono::Utc::now()).unwrap() {
+                RoomEvent::Change(change) => change,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// Applying events gives exactly the roster a fresh `member list`
+        /// would: the snapshot after the event is compared with one read from
+        /// the rows the room would then list.
+        #[test]
+        fn each_event_gives_the_roster_a_fresh_read_would() {
+            let mut snapshot = listed();
+            // An invited member joins, with their inviter.
+            let applied = snapshot.apply(&change(
+                r#"{"type":"member_added","room":"O","member":"NEWBBBBB","member_verifying_key":"KEYNEW","nickname":"New","how":"invited","provisional":false,"invited_by":"FULLAAAA","invited_by_verifying_key":"KEYFULL"}"#,
+            ));
+            assert!(applied.changed);
+            let roster = snapshot.roster();
+            assert_eq!(
+                roster.label_of_key.get("KEYNEW").map(String::as_str),
+                Some("NEWBBBBB")
+            );
+            assert_eq!(
+                roster.invited_by_key.get("KEYNEW").map(String::as_str),
+                Some("KEYFULL")
+            );
+            assert_eq!(
+                roster.nickname_of_key.get("KEYNEW").map(String::as_str),
+                Some("New")
+            );
+            assert!(!roster.provisional_ids.contains("NEWBBBBB"));
+
+            // The provisional member is sponsored: one full row, no provisional
+            // row left, the sponsor as inviter.
+            snapshot.apply(&change(
+                r#"{"type":"member_added","room":"O","member":"PROVAAAA","member_verifying_key":"KEYPROV","nickname":"Prov","how":"sponsored","provisional":false,"invited_by":"FULLAAAA","invited_by_verifying_key":"KEYFULL"}"#,
+            ));
+            let roster = snapshot.roster();
+            assert!(!roster.provisional_ids.contains("PROVAAAA"));
+            assert!(!roster.provisional_keys.contains("KEYPROV"));
+            assert_eq!(
+                roster.label_of_key.get("KEYPROV").map(String::as_str),
+                Some("PROVAAAA")
+            );
+            assert_eq!(
+                roster.invited_by_key.get("KEYPROV").map(String::as_str),
+                Some("KEYFULL")
+            );
+            assert_eq!(
+                roster
+                    .nicknames
+                    .iter()
+                    .filter(|(id, _)| id == "PROVAAAA")
+                    .count(),
+                1
+            );
+
+            // A newcomer admitted by proof of work: provisional, no inviter.
+            snapshot.apply(&change(
+                r#"{"type":"member_added","room":"O","member":"POWCCCCC","member_verifying_key":"KEYPOW","nickname":null,"how":"proof_of_work","provisional":true,"invited_by":null,"invited_by_verifying_key":null}"#,
+            ));
+            let roster = snapshot.roster();
+            assert!(roster.provisional_ids.contains("POWCCCCC"));
+            assert!(roster.provisional_keys.contains("KEYPOW"));
+            assert!(!roster.invited_by_key.contains_key("KEYPOW"));
+            // Its nickname record arrives in a later update (river#304).
+            snapshot.apply(&change(
+                r#"{"type":"nickname_changed","room":"O","member":"POWCCCCC","member_verifying_key":"KEYPOW","previous_nickname":null,"nickname":"Pow"}"#,
+            ));
+            assert_eq!(
+                snapshot
+                    .roster()
+                    .nickname_of_key
+                    .get("KEYPOW")
+                    .map(String::as_str),
+                Some("Pow")
+            );
+
+            // The deputy renames: standing is kept (no event reports grants).
+            snapshot.apply(&change(
+                r#"{"type":"nickname_changed","room":"O","member":"DEPUTYAA","member_verifying_key":"KEYDEP","previous_nickname":"Dep","nickname":"Deputy"}"#,
+            ));
+            let roster = snapshot.roster();
+            assert!(roster.deputies.contains("DEPUTYAA"));
+            assert!(roster.deputy_keys.contains("KEYDEP"));
+            assert!(roster
+                .nicknames
+                .contains(&("DEPUTYAA".into(), "Deputy".into())));
+
+            // Banned: the ban event changes no row, the removal does.
+            let ban = change(
+                r#"{"type":"ban_added","room":"O","ban_id":"b","banned_member":"FULLAAAA","banned_member_verifying_key":"KEYFULL","banned_by":"DEPUTYAA","banned_by_verifying_key":"KEYDEP","banned_at":"2026-12-06T00:00:00Z","provisional":false,"effective":true}"#,
+            );
+            assert!(!snapshot.apply(&ban).changed);
+            assert!(snapshot.apply(&change(
+                r#"{"type":"member_removed","room":"O","member":"FULLAAAA","member_verifying_key":"KEYFULL","nickname":"Full","provisional":false,"reason":"banned"}"#,
+            )).changed);
+            let roster = snapshot.roster();
+            assert!(!roster.label_of_key.contains_key("KEYFULL"));
+            assert!(!roster.nicknames.iter().any(|(id, _)| id == "FULLAAAA"));
+            assert!(!roster.verifying_keys.contains_key("FULLAAAA"));
+        }
+
+        /// The same event twice (a replay across a reconnect) changes nothing
+        /// the second time, and a nickname change keyed only by label is left
+        /// for the next full read.
+        #[test]
+        fn replays_are_idempotent_and_a_keyless_rename_changes_nothing() {
+            let mut snapshot = listed();
+            let join = change(
+                r#"{"type":"member_added","room":"O","member":"NEWBBBBB","member_verifying_key":"KEYNEW","nickname":"New","how":"invited","provisional":false,"invited_by":"FULLAAAA","invited_by_verifying_key":"KEYFULL"}"#,
+            );
+            assert!(snapshot.apply(&join).changed);
+            let once = snapshot.clone();
+            assert!(!snapshot.apply(&join).changed);
+            assert_eq!(snapshot, once);
+            assert!(!snapshot
+                .apply(&change(
+                    r#"{"type":"nickname_changed","room":"O","member":"FULLAAAA","member_verifying_key":null,"previous_nickname":"Full","nickname":"Other"}"#,
+                ))
+                .changed);
+            // Removing a member who is not listed changes nothing.
+            assert!(!snapshot
+                .apply(&change(
+                    r#"{"type":"member_removed","room":"O","member":"GONEGONE","member_verifying_key":"KEYGONE","nickname":null,"provisional":true,"reason":"pruned"}"#,
+                ))
+                .changed);
+        }
+
+        /// A provisional member whose label collides with a full member's:
+        /// removing the provisional one keeps the full member, matched by key.
+        #[test]
+        fn rows_are_matched_by_key_not_label() {
+            let mut snapshot = listed();
+            snapshot.apply(&change(
+                r#"{"type":"member_added","room":"O","member":"FULLAAAA","member_verifying_key":"KEYGROUND","nickname":"Full","how":"proof_of_work","provisional":true,"invited_by":null,"invited_by_verifying_key":null}"#,
+            ));
+            assert!(snapshot.roster().ambiguous_labels.contains("FULLAAAA"));
+            snapshot.apply(&change(
+                r#"{"type":"member_removed","room":"O","member":"FULLAAAA","member_verifying_key":"KEYGROUND","nickname":"Full","provisional":true,"reason":"banned"}"#,
+            ));
+            let roster = snapshot.roster();
+            assert!(!roster.ambiguous_labels.contains("FULLAAAA"));
+            assert_eq!(
+                roster.label_of_key.get("KEYFULL").map(String::as_str),
+                Some("FULLAAAA")
+            );
+            assert_eq!(snapshot.roster(), listed().roster());
+        }
+    }
 
     #[test]
     fn refusals_are_read_from_riverctls_pre_send_errors() {

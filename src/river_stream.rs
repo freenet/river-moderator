@@ -600,6 +600,199 @@ mod tests {
         assert_eq!(message.reply_to_author_id.as_deref(), Some("target-author"));
     }
 
+    /// The JSON shapes are riverctl 0.2.34's own (cli/src/stream_events.rs
+    /// tests, and the README "Stream events" table), field for field.
+    const MEMBER_ADDED: &[u8] = br#"{"type":"member_added","room":"OWNER","member":"BOBBBBBB","member_verifying_key":"KEYBOB","nickname":"Bob","how":"invited","provisional":false,"invited_by":"ALICEAAA","invited_by_verifying_key":"KEYALICE"}"#;
+
+    fn change(line: &[u8]) -> RoomChange {
+        match parse_event(line, Utc::now()).unwrap() {
+            RoomEvent::Change(change) => change,
+            other => panic!("not a room change: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_every_room_change_riverctl_emits() {
+        assert_eq!(
+            change(MEMBER_ADDED),
+            RoomChange::MemberAdded {
+                room: "OWNER".into(),
+                member: "BOBBBBBB".into(),
+                member_verifying_key: "KEYBOB".into(),
+                nickname: Some("Bob".into()),
+                how: JoinMethod::Invited,
+                provisional: false,
+                invited_by: Some("ALICEAAA".into()),
+                invited_by_verifying_key: Some("KEYALICE".into()),
+            }
+        );
+        let pow = change(
+            br#"{"type":"member_added","room":"OWNER","member":"CAROLCCC","member_verifying_key":"KEYCAROL","nickname":null,"how":"proof_of_work","provisional":true,"invited_by":null,"invited_by_verifying_key":null}"#,
+        );
+        assert!(matches!(
+            pow,
+            RoomChange::MemberAdded {
+                how: JoinMethod::ProofOfWork,
+                provisional: true,
+                nickname: None,
+                ..
+            }
+        ));
+        let sponsored = change(
+            br#"{"type":"member_added","room":"OWNER","member":"CAROLCCC","member_verifying_key":"KEYCAROL","nickname":"Carol","how":"sponsored","provisional":false,"invited_by":"ALICEAAA","invited_by_verifying_key":"KEYALICE"}"#,
+        );
+        assert!(matches!(
+            sponsored,
+            RoomChange::MemberAdded {
+                how: JoinMethod::Sponsored,
+                ..
+            }
+        ));
+        assert_eq!(
+            change(
+                br#"{"type":"member_removed","room":"OWNER","member":"BOBBBBBB","member_verifying_key":"KEYBOB","nickname":"Bob","provisional":false,"reason":"banned"}"#
+            ),
+            RoomChange::MemberRemoved {
+                room: "OWNER".into(),
+                member: "BOBBBBBB".into(),
+                member_verifying_key: "KEYBOB".into(),
+                provisional: false,
+                reason: RemovalReason::Banned,
+            }
+        );
+        let ban = br#"{"type":"ban_added","room":"OWNER","ban_id":"b1","banned_member":"BOBBBBBB","banned_member_verifying_key":"KEYBOB","banned_by":"ALICEAAA","banned_by_verifying_key":"KEYALICE","banned_at":"2026-12-06T10:00:00Z","provisional":false,"effective":true}"#;
+        let RoomChange::BanAdded(fields) = change(ban) else {
+            panic!("not a ban");
+        };
+        assert_eq!(
+            fields.banned_member_verifying_key.as_deref(),
+            Some("KEYBOB")
+        );
+        assert!(fields.effective && !fields.provisional);
+        let removed = String::from_utf8(ban.to_vec())
+            .unwrap()
+            .replace("ban_added", "ban_removed")
+            .replace("\"effective\":true", "\"effective\":false");
+        assert!(matches!(
+            change(removed.as_bytes()),
+            RoomChange::BanRemoved(BanChange {
+                effective: false,
+                ..
+            })
+        ));
+        assert_eq!(
+            change(
+                br#"{"type":"nickname_changed","room":"OWNER","member":"BOBBBBBB","member_verifying_key":"KEYBOB","previous_nickname":null,"nickname":"Robert"}"#
+            ),
+            RoomChange::NicknameChanged {
+                room: "OWNER".into(),
+                member: "BOBBBBBB".into(),
+                member_verifying_key: Some("KEYBOB".into()),
+                previous_nickname: None,
+                nickname: "Robert".into(),
+            }
+        );
+        assert_eq!(
+            change(
+                br#"{"type":"config_changed","room":"OWNER","configuration_version":3,"previous_configuration_version":2,"changed":["max_members","other"]}"#
+            ),
+            RoomChange::ConfigChanged {
+                room: "OWNER".into(),
+                changed: vec!["max_members".into(), "other".into()],
+            }
+        );
+    }
+
+    /// riverctl adds fields and enum values in ordinary releases: an unknown
+    /// field is ignored, an unknown `how` or `reason` still reads. A missing
+    /// required field is a skipped event, not a guess.
+    #[test]
+    fn room_changes_tolerate_additions_and_refuse_missing_identity() {
+        let extra = String::from_utf8(MEMBER_ADDED.to_vec()).unwrap().replace(
+            "\"how\":\"invited\"",
+            "\"how\":\"teleported\",\"added_later\":[1,2]",
+        );
+        assert!(matches!(
+            change(extra.as_bytes()),
+            RoomChange::MemberAdded {
+                how: JoinMethod::Other,
+                ..
+            }
+        ));
+        let reason = br#"{"type":"member_removed","room":"OWNER","member":"B","member_verifying_key":"K","provisional":true,"reason":"evaporated"}"#;
+        assert!(matches!(
+            change(reason),
+            RoomChange::MemberRemoved {
+                reason: RemovalReason::Other,
+                ..
+            }
+        ));
+        let keyless = br#"{"type":"member_added","room":"OWNER","member":"B","how":"invited"}"#;
+        let error = parse_event(keyless, Utc::now()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("member_verifying_key"),
+            "{error:#}"
+        );
+    }
+
+    /// The reader asks for exactly the kinds the parser reads, never `all`,
+    /// which would pass kinds added by a later riverctl to a parser that
+    /// rejects them.
+    #[test]
+    fn the_reader_lists_the_event_kinds_it_reads() {
+        let kinds: Vec<&str> = STREAM_EVENT_KINDS.split(',').collect();
+        assert_eq!(
+            kinds,
+            [
+                "messages",
+                "reactions",
+                "deletes",
+                "members",
+                "bans",
+                "nicknames",
+                "config"
+            ]
+        );
+        let source = include_str!("river_stream.rs");
+        let production = source.split_once("mod tests").unwrap().0;
+        assert!(production.contains(".arg(\"--events\")\n        .arg(STREAM_EVENT_KINDS)"));
+    }
+
+    /// The startup check reads the version riverctl reports.
+    #[tokio::test]
+    async fn the_events_check_refuses_a_riverctl_older_than_0_2_34() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/config.example.toml"
+        )))
+        .unwrap()
+        .river;
+        for (version, ok) in [("0.2.33", false), ("0.2.34", true), ("0.3.0", true)] {
+            let path = dir.path().join(format!("riverctl-{version}"));
+            std::fs::write(&path, format!("#!/bin/sh\necho 'river {version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            config.riverctl_path = path;
+            let mut result = ensure_stream_events_supported(&config).await;
+            // A just-written script can fail to exec with ETXTBSY while another
+            // test's fork still holds its descriptor; that is not the answer.
+            for _ in 0..50 {
+                match &result {
+                    Err(e) if format!("{e:#}").contains("busy") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        result = ensure_stream_events_supported(&config).await;
+                    }
+                    _ => break,
+                }
+            }
+            assert_eq!(result.is_ok(), ok, "{version}: {result:?}");
+            if let Err(error) = result {
+                assert!(format!("{error:#}").contains("0.2.34"), "{error:#}");
+            }
+        }
+    }
+
     #[test]
     fn rejects_unknown_event_type() {
         assert!(parse_event(

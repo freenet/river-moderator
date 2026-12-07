@@ -163,6 +163,8 @@ pub async fn run_moderator(config: Config) -> Result<()> {
             members: members.clone(),
             sponsor: sponsor.clone(),
             settle: ROOM_CHANGE_SETTLE,
+            retry_min: RESYNC_RETRY_MIN,
+            retry_max: RESYNC_RETRY_MAX,
         };
         tokio::spawn(async move { roster_task.run(roster_receiver, snapshot).await });
     }
@@ -1231,6 +1233,9 @@ struct RosterEvents {
     members: Arc<MemberRegistry>,
     sponsor: Option<Arc<crate::sponsor::Sponsor>>,
     settle: std::time::Duration,
+    /// First retry of a failed resync, doubling up to `retry_max`.
+    retry_min: std::time::Duration,
+    retry_max: std::time::Duration,
 }
 
 impl RosterEvents {
@@ -1267,15 +1272,16 @@ impl RosterEvents {
                     Err(_settled) => break,
                 }
             }
-            let (work, resync_failed) = self.apply_batch(&mut snapshot, batch).await;
-            retry = match (resync_failed, retry) {
-                (false, _) => None,
-                (true, None) => Some((
-                    tokio::time::Instant::now() + RESYNC_RETRY_MIN,
-                    RESYNC_RETRY_MIN,
-                )),
-                (true, Some((_, wait))) => {
-                    let wait = (wait * 2).min(RESYNC_RETRY_MAX);
+            let (work, resynced) = self.apply_batch(&mut snapshot, batch).await;
+            // A batch with no resync in it leaves a pending retry pending.
+            retry = match (resynced, retry) {
+                (None, retry) => retry,
+                (Some(true), _) => None,
+                (Some(false), None) => {
+                    Some((tokio::time::Instant::now() + self.retry_min, self.retry_min))
+                }
+                (Some(false), Some((_, wait))) => {
+                    let wait = (wait * 2).min(self.retry_max);
                     Some((tokio::time::Instant::now() + wait, wait))
                 }
             };
@@ -1288,15 +1294,16 @@ impl RosterEvents {
 
     /// Apply a batch in order. A resync replaces the rows with a fresh read,
     /// so changes queued before it are superseded and changes after it are
-    /// applied on top. Returns the work and whether a resync failed (and the
-    /// batch's changes went onto the last good roster).
+    /// applied on top. Returns the work and, if the batch held a resync,
+    /// whether the last one succeeded (when it failed, the batch's changes
+    /// went onto the last good roster).
     async fn apply_batch(
         &self,
         snapshot: &mut crate::river_action::RosterSnapshot,
         batch: Vec<RosterInput>,
-    ) -> (RosterWork, bool) {
+    ) -> (RosterWork, Option<bool>) {
         let mut work = RosterWork::default();
-        let mut failed = false;
+        let mut resynced = None;
         for input in batch {
             match input {
                 RosterInput::Resync => {
@@ -1310,10 +1317,10 @@ impl RosterEvents {
                             *snapshot = fresh;
                             // Whatever came before is in the read.
                             work = RosterWork::after_resync();
-                            failed = false;
+                            resynced = Some(true);
                         }
                         Err(error) => {
-                            failed = true;
+                            resynced = Some(false);
                             tracing::warn!(
                                 error = %format!("{error:#}"),
                                 "roster resync failed; keeping the last known-good roster \
@@ -1337,7 +1344,7 @@ impl RosterEvents {
                 }
             }
         }
-        (work, failed)
+        (work, resynced)
     }
 
     async fn act(
@@ -1396,6 +1403,11 @@ impl RosterEvents {
                     );
                 }
             }
+        }
+        if work.publish && !work.resynced {
+            // The short-lived roster cache the ban path reuses predates this
+            // change: drop it, so the next decision reads the room.
+            crate::river_action::forget_cached_roster(&config.river, room_owner);
         }
         if work.resynced || work.publish {
             check_configured_identities(config, &fresh);
@@ -14039,11 +14051,21 @@ esac
             ))
         }
 
-        /// The trigger loop as `run_moderator` spawns it, with a short settle.
+        /// The trigger loop as `run_moderator` spawns it, with a short settle
+        /// and the re-check timer out of the way: these tests drive requests.
         fn spawn_trigger_loop(
             live: &Live,
             sponsor: &Arc<crate::sponsor::Sponsor>,
             settle_ms: u64,
+        ) -> tokio::task::JoinHandle<()> {
+            spawn_rechecking_trigger_loop(live, sponsor, settle_ms, 3_600_000)
+        }
+
+        fn spawn_rechecking_trigger_loop(
+            live: &Live,
+            sponsor: &Arc<crate::sponsor::Sponsor>,
+            settle_ms: u64,
+            recheck_ms: u64,
         ) -> tokio::task::JoinHandle<()> {
             tokio::spawn(sponsor_trigger_loop(
                 live.config.clone(),
@@ -14053,9 +14075,93 @@ esac
                 sponsor.clone(),
                 live.sponsor_trigger.clone(),
                 std::time::Duration::from_millis(settle_ms),
-                // Out of the way: these tests drive requests, not the timer.
-                std::time::Duration::from_secs(3600),
+                std::time::Duration::from_millis(recheck_ms),
             ))
+        }
+
+        /// The roster the roster task would hold: what the room lists.
+        async fn load_roster(live: &Live) {
+            *live.roster.write().await =
+                crate::river_action::fetch_roster(&live.config.river, OWNER)
+                    .await
+                    .unwrap();
+        }
+
+        /// A member who has the clean messages but did not qualify when they
+        /// posted (here: no request was answered then) is sponsored by the
+        /// re-check, with nothing further said in the room. This is the
+        /// time-based half of the old periodic sweep: `min_present_minutes`
+        /// passing, or an hour freeing, happens with no event.
+        #[tokio::test]
+        async fn the_recheck_sponsors_a_member_who_qualifies_with_no_new_message() {
+            let mut live =
+                Live::scripted(&[("NEWCOMER", true)], &["allow:none", "allow:none"]).await;
+            sponsorable_newcomer(&mut live);
+            let sponsor = test_sponsor(&live);
+            live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
+            live.send("NEWCOMER", 2, ORDINARY, -2700, -2700).await;
+            // The request their message made is lost (as when they qualify
+            // only later, by time), so only the re-check can find them.
+            let _ = live.sponsor_trigger.take();
+            load_roster(&live).await;
+            let task = spawn_rechecking_trigger_loop(&live, &sponsor, 10, 50);
+            until_sweeps(&sponsor, 1).await;
+            let calls = sponsor_calls(&live);
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(calls[0].contains("KEYNEWCOMER"));
+            assert_eq!(live.sponsor_trigger.handled(), 0, "no request was answered");
+            task.abort();
+        }
+
+        /// The re-check reads the room only when someone qualifies on the
+        /// bot's own records: a provisional member with one clean message
+        /// costs no sweep and no riverctl call however often it runs.
+        #[tokio::test]
+        async fn the_recheck_reads_nothing_while_no_one_qualifies() {
+            let mut live = Live::scripted(&[("NEWCOMER", true)], &["allow:none"]).await;
+            sponsorable_newcomer(&mut live);
+            let sponsor = test_sponsor(&live);
+            live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
+            let _ = live.sponsor_trigger.take();
+            load_roster(&live).await;
+            let before = riverctl_calls(&live);
+            let task = spawn_rechecking_trigger_loop(&live, &sponsor, 10, 20);
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert_eq!(sponsor.sweeps_completed(), 0);
+            assert_eq!(riverctl_calls(&live), before, "no riverctl call");
+            task.abort();
+        }
+
+        /// A member a sweep refused after reading the room (at the member cap)
+        /// is not swept again by every re-check: once per hold, or after a
+        /// sweep the loop did not start.
+        #[tokio::test]
+        async fn the_recheck_does_not_repeat_a_refused_sweep() {
+            let mut live =
+                Live::scripted(&[("NEWCOMER", true)], &["allow:none", "allow:none"]).await;
+            sponsorable_newcomer(&mut live);
+            live.tweak(|c| c.sponsor.member_cap_percent = 10);
+            let sponsor = test_sponsor(&live);
+            live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
+            live.send("NEWCOMER", 2, ORDINARY, -2700, -2700).await;
+            let _ = live.sponsor_trigger.take();
+            load_roster(&live).await;
+            let task = spawn_rechecking_trigger_loop(&live, &sponsor, 10, 20);
+            until_sweeps(&sponsor, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert_eq!(sponsor.sweeps_completed(), 1, "refused once, held");
+            assert!(sponsor_calls(&live).is_empty(), "the room is at the cap");
+            // A sweep the roster task runs (a member left) clears the hold.
+            sponsor
+                .sweep(
+                    &live.config,
+                    &live.state,
+                    &live.members,
+                    &RoomRoster::default(),
+                )
+                .await;
+            until_sweeps(&sponsor, 3).await;
+            task.abort();
         }
 
         async fn until_sweeps(sponsor: &crate::sponsor::Sponsor, n: u64) {
@@ -17417,6 +17523,460 @@ esac
             );
         }
 
+        /// Room events: the roster task as `run_moderator` spawns it, with a
+        /// short settle and retry, fed what the main loop forwards.
+        mod room_events {
+            use super::*;
+
+            struct Events {
+                live: Live,
+                inputs: mpsc::UnboundedSender<RosterInput>,
+                task: tokio::task::JoinHandle<()>,
+            }
+
+            impl Drop for Events {
+                fn drop(&mut self) {
+                    self.task.abort();
+                }
+            }
+
+            fn rows(rows: &[(&str, bool)]) -> serde_json::Value {
+                serde_json::Value::Array(
+                    rows.iter()
+                        .map(|(id, provisional)| {
+                            serde_json::json!({"member_id": id, "nickname": id, "deputized_by": [],
+                                "provisional": provisional, "verifying_key": format!("KEY{id}"),
+                                "invited_by": (!provisional).then_some("OWNER001"),
+                                "invited_by_verifying_key": (!provisional).then_some("KEYOWNER001")})
+                        })
+                        .collect(),
+                )
+            }
+
+            async fn events(
+                members: &[(&str, bool)],
+                sponsor: Option<Arc<crate::sponsor::Sponsor>>,
+            ) -> Events {
+                let live = Live::new(members, false).await;
+                let (inputs, receiver) = mpsc::unbounded_channel();
+                let task = tokio::spawn(
+                    RosterEvents {
+                        config: live.config.clone(),
+                        roster: live.roster.clone(),
+                        state: live.state.clone(),
+                        members: live.members.clone(),
+                        sponsor,
+                        settle: std::time::Duration::from_millis(20),
+                        retry_min: std::time::Duration::from_millis(50),
+                        retry_max: std::time::Duration::from_millis(200),
+                    }
+                    .run(receiver, crate::river_action::RosterSnapshot::default()),
+                );
+                Events { live, inputs, task }
+            }
+
+            impl Events {
+                fn send(&self, json: serde_json::Value) {
+                    let line = serde_json::to_vec(&json).unwrap();
+                    let RoomEvent::Change(change) =
+                        crate::river_stream::parse_event(&line, Utc::now()).unwrap()
+                    else {
+                        panic!("not a room change");
+                    };
+                    self.inputs.send(RosterInput::Change(change)).unwrap();
+                }
+                fn resync(&self) {
+                    self.inputs.send(RosterInput::Resync).unwrap();
+                }
+                fn set_rows(&self, rows: serde_json::Value) {
+                    std::fs::write(
+                        self.live.control.join("members.json"),
+                        serde_json::to_vec(&rows).unwrap(),
+                    )
+                    .unwrap();
+                }
+                fn calls(&self, needle: &str) -> usize {
+                    std::fs::read_to_string(self.live.control.join("calls.log"))
+                        .unwrap_or_default()
+                        .lines()
+                        .filter(|l| l.contains(needle))
+                        .count()
+                }
+                async fn until(&self, what: &str, done: impl Fn(&Self, &RoomRoster) -> bool) {
+                    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                        loop {
+                            let roster = self.live.roster.read().await.clone();
+                            if done(self, &roster) {
+                                return;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+                }
+                /// Long enough for a settled batch and its spawned pass.
+                async fn quiet(&self) {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+            }
+
+            fn joined(id: &str, how: &str, provisional: bool) -> serde_json::Value {
+                serde_json::json!({"type": "member_added", "room": OWNER, "member": id,
+                    "member_verifying_key": format!("KEY{id}"), "nickname": id, "how": how,
+                    "provisional": provisional,
+                    "invited_by": (!provisional).then_some("OWNER001"),
+                    "invited_by_verifying_key": (!provisional).then_some("KEYOWNER001")})
+            }
+
+            fn removed(id: &str, reason: &str, provisional: bool) -> serde_json::Value {
+                serde_json::json!({"type": "member_removed", "room": OWNER, "member": id,
+                    "member_verifying_key": format!("KEY{id}"), "nickname": id,
+                    "provisional": provisional, "reason": reason})
+            }
+
+            fn ban(kind: &str, id: &str) -> serde_json::Value {
+                serde_json::json!({"type": kind, "room": OWNER, "ban_id": format!("ban-{id}"),
+                    "banned_member": id, "banned_member_verifying_key": format!("KEY{id}"),
+                    "banned_by": "OWNER001", "banned_by_verifying_key": "KEYOWNER001",
+                    "banned_at": "2026-12-06T00:00:00Z", "provisional": true, "effective": true})
+            }
+
+            fn renamed(id: &str, from: &str, to: &str) -> serde_json::Value {
+                serde_json::json!({"type": "nickname_changed", "room": OWNER, "member": id,
+                    "member_verifying_key": format!("KEY{id}"), "previous_nickname": from,
+                    "nickname": to})
+            }
+
+            /// The roster is read in full once per (re)connect and kept from
+            /// events in between: joins, renames and removals reach the shared
+            /// roster with no further `member list` call.
+            #[tokio::test]
+            async fn events_keep_the_roster_with_one_read_per_connect() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                assert_eq!(events.calls("member list"), 1);
+
+                events.send(joined("NEWBBBBB", "invited", false));
+                events.send(joined("POWCCCCC", "proof_of_work", true));
+                events.send(renamed("FULLAAAA", "FULLAAAA", "Renamed"));
+                events
+                    .until("the changes", |_, r| {
+                        r.label_of_key.contains_key("KEYNEWBBBBB")
+                            && r.provisional_ids.contains("POWCCCCC")
+                            && r.nicknames.contains(&("FULLAAAA".into(), "Renamed".into()))
+                    })
+                    .await;
+                events.send(removed("NEWBBBBB", "pruned", false));
+                events
+                    .until("the removal", |_, r| {
+                        !r.label_of_key.contains_key("KEYNEWBBBBB")
+                    })
+                    .await;
+                events.quiet().await;
+                assert_eq!(events.calls("member list"), 1, "no re-read on events");
+
+                // The rename reached the name registry at once, as a rename.
+                let held = events
+                    .live
+                    .state
+                    .nickname_holding(OWNER, "KEYFULLAAAA")
+                    .unwrap()
+                    .expect("recorded");
+                assert_eq!(held.comparable, crate::impersonation::comparable("Renamed"));
+                assert!(held
+                    .earlier_names
+                    .iter()
+                    .any(|(name, _, _)| *name == crate::impersonation::comparable("FULLAAAA")));
+
+                // A reconnect reads the room again; a member who left while
+                // the stream was down is gone, and a change after the resync
+                // applies on top of it.
+                events.set_rows(rows(&[("FULLAAAA", false)]));
+                events.resync();
+                events.send(joined("LATEDDDD", "invited", false));
+                events
+                    .until("the second resync", |_, r| {
+                        !r.provisional_ids.contains("POWCCCCC")
+                            && r.label_of_key.contains_key("KEYLATEDDDD")
+                    })
+                    .await;
+                assert_eq!(events.calls("member list"), 2);
+            }
+
+            /// A change queued before a resync is superseded by it: the read
+            /// is what the room says.
+            #[tokio::test]
+            async fn a_resync_supersedes_changes_queued_before_it() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                events.send(joined("GHOSTEEE", "invited", false));
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                events.quiet().await;
+                assert!(!events
+                    .live
+                    .roster
+                    .read()
+                    .await
+                    .label_of_key
+                    .contains_key("KEYGHOSTEEE"));
+            }
+
+            /// A failed resync keeps the last roster, applies changes to it,
+            /// and is retried until a read succeeds.
+            #[tokio::test]
+            async fn a_failed_resync_is_retried_and_changes_still_apply() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                std::fs::write(events.live.control.join("members_fail"), "2").unwrap();
+                events.resync();
+                events.send(joined("NEWBBBBB", "invited", false));
+                events
+                    .until("the change on the old roster", |_, r| {
+                        r.label_of_key.contains_key("KEYNEWBBBBB")
+                    })
+                    .await;
+                events
+                    .until("a retried resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                assert_eq!(events.calls("member list"), 3, "two failures, then a read");
+            }
+
+            /// A provisional key the bot banned comes back (its ban fell off
+            /// the capped list and it re-joined by proof of work): the join
+            /// event re-bans it, without waiting for anything else.
+            #[tokio::test]
+            async fn a_banned_key_that_rejoins_is_rebanned_on_its_join() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                seed_banned_in(&events.live.state, "PROVAAAA", Duration::minutes(30));
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                events.quiet().await;
+                assert_eq!(events.calls("member ban"), 0, "not listed: nothing to do");
+                // The room now lists it (the ban path reads the room fresh).
+                events.set_rows(rows(&[("FULLAAAA", false), ("PROVAAAA", true)]));
+                events.send(ban("ban_removed", "PROVAAAA"));
+                events.send(joined("PROVAAAA", "proof_of_work", true));
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while events.calls("member ban") == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "not re-banned: {}",
+                        std::fs::read_to_string(events.live.control.join("calls.log")).unwrap()
+                    )
+                });
+                assert_eq!(events.calls("member ban"), 1);
+            }
+
+            /// A ban made by anyone (here by hand: the bot did not make it)
+            /// arrives as `ban_added` and `member_removed`; the ban list is
+            /// read and the bot's standing notice to the member comes down. A
+            /// rename alone reads no ban list.
+            #[tokio::test]
+            async fn a_ban_event_retracts_replies_to_the_banned_member() {
+                let events = events(&[("FULLAAAA", false), ("BADBBBBB", false)], None).await;
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYBADBBBBB")
+                    })
+                    .await;
+                events.quiet().await;
+                let bans_read = events.calls("debug bans");
+                assert_eq!(bans_read, 1, "the resync reads the ban list once");
+                events.send(renamed("FULLAAAA", "FULLAAAA", "Other"));
+                events.quiet().await;
+                assert_eq!(events.calls("debug bans"), bans_read, "a rename reads none");
+
+                events
+                    .live
+                    .state
+                    .reserve_name_notice(&crate::state::NameNotice {
+                        room_owner: OWNER.into(),
+                        member_id: "BADBBBBB".into(),
+                        warned_name: "bad".into(),
+                        target_message_id: "target".into(),
+                        notice_message_id: Some("notice-bad".into()),
+                        noticed_at: Utc::now(),
+                        decision_id: "d".into(),
+                        sent: true,
+                        seen: false,
+                        posted_at: Some(Utc::now()),
+                        renewals: 0,
+                        category: None,
+                    })
+                    .unwrap();
+                // A ban that is on the list but has not removed anyone (the
+                // member is still listed): nothing is retracted.
+                std::fs::write(
+                    events.live.control.join("bans.json"),
+                    serde_json::to_vec(&serde_json::json!([{"banned_user_id": "BADBBBBB",
+                        "provisional": false, "enforcement": "enforcing"}]))
+                    .unwrap(),
+                )
+                .unwrap();
+                events.send(ban("ban_added", "BADBBBBB"));
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while events.calls("debug bans") == bans_read {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the ban list is read on ban_added");
+                events.quiet().await;
+                assert_eq!(events.calls("message delete"), 0, "still listed: kept");
+                // The removal follows: now it comes down.
+                events.send(removed("BADBBBBB", "banned", false));
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while events.calls("message delete notice-bad") == 0
+                        && events.calls("notice-bad") == 0
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the notice is retracted");
+                assert!(events
+                    .live
+                    .state
+                    .name_notice(OWNER, "BADBBBBB")
+                    .unwrap()
+                    .is_none());
+            }
+
+            /// Sponsor sweeps follow the room changes that can change their
+            /// answer (a removal frees a place under the cap), not renames,
+            /// and run once per settled batch.
+            #[tokio::test]
+            async fn a_removal_runs_a_sponsor_sweep_and_a_rename_does_not() {
+                let live_for_sponsor = Live::new(&[], false).await;
+                let sponsor = test_sponsor(&live_for_sponsor);
+                let events = events(
+                    &[("FULLAAAA", false), ("GONEBBBB", false)],
+                    Some(sponsor.clone()),
+                )
+                .await;
+                events.resync();
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while sponsor.sweeps_completed() < 1 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the resync sweeps");
+                events.send(renamed("FULLAAAA", "FULLAAAA", "Other"));
+                events.send(joined("NEWCCCCC", "invited", false));
+                events.quiet().await;
+                assert_eq!(
+                    sponsor.sweeps_completed(),
+                    1,
+                    "no sweep for a rename or a join"
+                );
+                events.send(removed("GONEBBBB", "pruned", false));
+                tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                    while sponsor.sweeps_completed() < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("a removal sweeps");
+                events.quiet().await;
+                assert_eq!(sponsor.sweeps_completed(), 2);
+            }
+
+            /// A removal the room reports ends the member's claim to their name
+            /// once the confirm time passes on the clock, with no full read.
+            #[tokio::test]
+            async fn a_reported_removal_starts_the_name_claim_absence() {
+                let events = events(&[("FULLAAAA", false), ("GONEBBBB", false)], None).await;
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYGONEBBBB")
+                    })
+                    .await;
+                events.quiet().await;
+                events.send(removed("GONEBBBB", "pruned", false));
+                events
+                    .until("the removal", |_, r| {
+                        !r.label_of_key.contains_key("KEYGONEBBBB")
+                    })
+                    .await;
+                events.quiet().await;
+                let state = &events.live.state;
+                let held = state
+                    .nickname_holding(OWNER, "KEYGONEBBBB")
+                    .unwrap()
+                    .unwrap();
+                assert!(held.missing_since.is_some());
+                let later =
+                    Utc::now() + Duration::seconds(crate::state::ABSENCE_CONFIRM_SECONDS + 1);
+                assert_eq!(state.confirm_departures(OWNER, later).unwrap(), 1);
+                let ended = state
+                    .nickname_holding(OWNER, "KEYGONEBBBB")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(ended.comparable, "");
+                let kept = state
+                    .nickname_holding(OWNER, "KEYFULLAAAA")
+                    .unwrap()
+                    .unwrap();
+                assert!(kept.missing_since.is_none());
+            }
+        }
+
+        /// The reader asks for a resync on every connect, queued ahead of
+        /// that connection's events; the main loop hands it and room changes
+        /// to the roster task; the ten-minute poll is gone.
+        #[test]
+        fn the_reader_resyncs_on_every_connect_and_nothing_polls_the_room() {
+            let code = squashed_code_only();
+            let reader = code_between(&code, "asyncfnreader_loop(", "asyncfnsponsor_trigger_loop(");
+            in_order(
+                &reader,
+                &[
+                    "ensure_stream_events_supported(",
+                    "matchspawn_reader(",
+                    "sender.send(Queued::Resync).await",
+                    "reader.next_event(",
+                ],
+            );
+            let run = code_between(&code, "pubasyncfnrun_moderator(", "asyncfnreader_loop(");
+            assert!(run.contains("ensure_stream_events_supported(&config.river).await?;"));
+            assert!(run.contains("Queued::Resync=>{let_=roster_inputs.send(RosterInput::Resync);"));
+            assert!(run.contains("let_=roster_inputs.send(RosterInput::Change(change));"));
+            assert!(!code.contains("roster_refresh_loop"));
+            // The only timers left: the clock-driven expiry (local only) and
+            // the sponsor re-check (local until someone qualifies).
+            let expiry = code_between(
+                &code,
+                "asyncfnlocal_expiry_loop(",
+                "asyncfnprocess_message(",
+            );
+            assert!(!expiry.contains("fetch_roster"));
+            assert!(!expiry.contains("fetch_banned_ids"));
+            let trigger = code_between(&code, "asyncfnsponsor_trigger_loop(", "fnsponsorable_key(");
+            assert!(!trigger.contains("fetch_roster"));
+        }
+
         fn set_bans(rig: &Rig, ids: &[&str]) {
             let json: Vec<_> = ids
                 .iter()
@@ -17431,6 +17991,10 @@ esac
 
         /// Record a ban as the bot would have, with an aged, settled marker.
         fn seed_banned(rig: &Rig, id: &str, age: Duration) {
+            seed_banned_in(&rig.state, id, age);
+        }
+
+        fn seed_banned_in(state: &ModerationState, id: &str, age: Duration) {
             let key = format!("KEY{id}");
             let at = Utc::now() - age;
             let pending = PendingBan {
@@ -17441,12 +18005,10 @@ esac
                 created_at: at,
             };
             assert_eq!(
-                rig.state
-                    .claim_provisional_ban(&pending, at, 30, 240)
-                    .unwrap(),
+                state.claim_provisional_ban(&pending, at, 30, 240).unwrap(),
                 BanClaim::Claimed
             );
-            rig.state
+            state
                 .record_banned_key(&crate::state::BannedKeyRecord {
                     room_owner: OWNER.into(),
                     member_id: id.into(),
