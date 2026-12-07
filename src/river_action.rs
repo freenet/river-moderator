@@ -548,7 +548,10 @@ impl RosterSnapshot {
     /// event changed since the last full replacement, the snapshot's rows
     /// stand, taking only deputy grants from the read (no event carries
     /// those); for every other key the read stands.
-    pub fn merged_with(&self, fresh: &Self) -> Self {
+    ///
+    /// `add_only` also keeps every row the read does not list: such a read
+    /// can add members and update rows, never drop one.
+    pub fn merged_with(&self, fresh: &Self, add_only: bool) -> Self {
         let touched = |row: &ListedMember| {
             row.verifying_key
                 .as_ref()
@@ -570,6 +573,21 @@ impl RosterSnapshot {
                 row.deputized_by = read.deputized_by.clone();
             }
             rows.push(row);
+        }
+        if add_only {
+            let read = fresh.keys();
+            rows.extend(
+                self.rows
+                    .iter()
+                    .filter(|row| {
+                        !touched(row)
+                            && row
+                                .verifying_key
+                                .as_ref()
+                                .is_some_and(|key| !read.contains(key))
+                    })
+                    .cloned(),
+            );
         }
         Self {
             rows,
@@ -2615,7 +2633,7 @@ mod tests {
             ]"#,
             )
             .unwrap();
-            let merged = snapshot.merged_with(&older);
+            let merged = snapshot.merged_with(&older, false);
             let roster = merged.roster();
             assert!(
                 roster.provisional_keys.contains("KEYNEW"),
@@ -2641,6 +2659,12 @@ mod tests {
             granted.rows[0].deputized_by.clear();
             assert!(granted.same_rows_except_deputies(&snapshot));
             assert!(!granted.same_rows(&snapshot));
+            // An add-only read keeps the untouched key it does not list, and
+            // still takes its grants.
+            let added = snapshot.merged_with(&older, true);
+            assert!(added.roster().provisional_keys.contains("KEYPROV"));
+            assert!(added.roster().deputy_keys.contains("KEYFULL"));
+            assert!(!added.roster().deputies.contains("DEPUTYAA"));
         }
 
         /// The confirming read compares members, not row order.

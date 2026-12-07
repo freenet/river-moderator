@@ -639,9 +639,9 @@ moderator retracts:
   performs retract immediately, and other bans (for example one made by hand
   with the owner key) are read from the room's ban list (`riverctl debug
   bans`) when the stream reports a ban (`ban_added`, or `member_removed`
-  with reason `banned`), once more five minutes after that, and after every
-  reader (re)connect; a failed read is retried after 30 seconds, doubling to
-  ten minutes. Only bans riverctl reports as
+  with reason `banned`), every ten minutes whatever the room does, and after
+  every reader (re)connect; a failed read is retried after 30 seconds,
+  doubling to ten minutes. Only bans riverctl reports as
   `enforcing` or `undetermined`, on members the member list no longer shows,
   count; `inert`, missing or unknown values never do. Absence
   from the member list alone is deliberately NOT used: a partial or stale
@@ -665,10 +665,10 @@ Limits. None of them removes a reply that should stay:
   read that follows the reconnect. The stream reads its starting state at
   about the time of the reconnect's member-list read; a ban landing between
   the two is acted on at the merged read a minute later, and only if that
-  read shows the roster changed;
-- a reply that was still being classified or sent when its target's author
-  was banned is retracted by the pass five minutes after the ban, or at the
-  next ban-list read if it was still in flight then;
+  read shows the roster changed; the ten-minute retraction pass also reads the
+  ban list, whatever the roster shows;
+- a reply posted to a member after their ban (still being classified or sent
+  when the ban landed) is retracted by the next ten-minute pass;
 - a same-name notice can be sent for deletion twice when a ban sweep and that
   notice's own deadline step overlap; the second call acts on a notice that is
   already gone, and nothing is restored.

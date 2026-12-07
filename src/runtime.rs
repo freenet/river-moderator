@@ -173,6 +173,7 @@ pub async fn run_moderator(config: Config) -> Result<()> {
             repair_min_interval: REPAIR_MIN_INTERVAL,
             passes: PassTiming::PRODUCTION,
             counters: Arc::default(),
+            drift_read: DRIFT_READ_INTERVAL,
             // TEMPORARY STOPGAP: see `DEPUTY_REREAD_STOPGAP`.
             deputy_reread: (!crate::river_stream::streams_deputies())
                 .then_some(DEPUTY_REREAD_STOPGAP),
@@ -815,9 +816,12 @@ struct ReaderEvent {
 
 /// The roster task ended while the service runs: alarm, and give the error
 /// `run_moderator` exits with.
-fn roster_task_ended(ended: std::result::Result<(), tokio::task::JoinError>) -> anyhow::Error {
+fn roster_task_ended(
+    ended: std::result::Result<std::result::Result<(), String>, tokio::task::JoinError>,
+) -> anyhow::Error {
     let reason = match ended {
-        Ok(()) => "it returned".to_owned(),
+        Ok(Ok(())) => "it returned".to_owned(),
+        Ok(Err(reason)) => reason,
         Err(error) => format!("{error}"),
     };
     let message = format!(
@@ -825,7 +829,7 @@ fn roster_task_ended(ended: std::result::Result<(), tokio::task::JoinError>) -> 
          roster"
     );
     tracing::error!("{message}");
-    crate::alarm::record(crate::alarm::AlarmKind::RosterTaskStopped, &message);
+    crate::alarm::record_fatal(crate::alarm::AlarmKind::RosterTaskStopped, &message);
     anyhow::anyhow!(message)
 }
 
@@ -914,9 +918,9 @@ async fn pump_connection<R: tokio::io::AsyncBufRead + Unpin>(
                     &format!("{error:#}; it went unmoderated"),
                 );
                 // A room change that could not be read: the roster is
-                // reloaded rather than left missing it.
+                // repaired rather than left missing it.
                 if crate::river_stream::skipped_room_change(&error)
-                    && roster_inputs.send(RosterInput::Resync).is_err()
+                    && roster_inputs.send(RosterInput::Missed).is_err()
                 {
                     return ConnectionEnd::Closed;
                 }
@@ -1187,8 +1191,9 @@ const RESYNC_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(600
 /// says which read is later: on a slow node the stream's can be, and a change
 /// between the two is then in neither. A second read once the stream has long
 /// been running catches that. It runs once per connect, never on a cycle, and
-/// is MERGED (`RosterSnapshot::merged_with`): it cannot undo a change an event
-/// reported, so a read served from an older copy of the room does no harm.
+/// is MERGED add-only (`RosterSnapshot::merged_with`): it cannot undo a change
+/// an event reported, nor drop a row the resync listed, so a read served from
+/// an older copy of the room does no harm.
 const RESYNC_CONFIRM_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The least time between two repair reads (a room change naming a member the
@@ -1209,10 +1214,19 @@ const SWEEP_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6
 const PASS_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(30);
 const PASS_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// A retraction pass a ban asked for runs once more this long after it
-/// finishes, for a reply that was still being classified or sent when the ban
-/// landed. This bounds that case inside the old poll's ten minutes.
-const RETRACT_FOLLOW_UP: std::time::Duration = std::time::Duration::from_secs(300);
+/// The retraction pass runs again this long after it last finished, whatever
+/// the room does: a reply to a banned member can be posted any time after the
+/// ban (still being classified, or a deadline's), and no event reports it. The
+/// old roster poll ran it at this interval; it costs one `debug bans` read.
+const RETRACT_TICK: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The permanent drift read: the roster is read and merged in at this
+/// interval for as long as the service runs, whatever event kinds the stream
+/// carries. Events keep the roster; this is what bounds how long it can stay
+/// wrong when they do not (a change no event reports, a resync served from an
+/// older copy of the room, a merged read that dropped an untouched row). It
+/// acts only on a difference, and never delays an action.
+const DRIFT_READ_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1800);
 
 /// What the roster task is given, in stream order.
 ///
@@ -1222,8 +1236,12 @@ const RETRACT_FOLLOW_UP: std::time::Duration = std::time::Duration::from_secs(30
 #[derive(Debug)]
 enum RosterInput {
     /// Reload the roster with `member list`, replacing it: the reader
-    /// (re)connected, or a room change could not be read.
+    /// (re)connected.
     Resync,
+    /// A room change could not be read. The stream is live, so the changes
+    /// applied are newer than any read: ask for a merged repair read (rate
+    /// limited) and the passes, rather than a replacing resync.
+    Missed,
     Change(crate::river_stream::RoomChange),
     /// A read the task started and ran outside its loop, to be merged in
     /// (`RosterSnapshot::merged_with`). `epoch` is the resync count when it
@@ -1243,9 +1261,11 @@ enum ReadKind {
     Confirm,
     /// A room change named a member the roster does not hold.
     Repair,
-    /// The deputy re-read stopgap (`DEPUTY_REREAD_STOPGAP`). Also detects
-    /// drift: a read that differs beyond deputy grants is acted on in full.
-    Deputies,
+    /// The periodic read: the permanent drift read (`DRIFT_READ_INTERVAL`),
+    /// run more often while the deputy re-read stopgap is on
+    /// (`DEPUTY_REREAD_STOPGAP`). The only read that may drop a row: a read
+    /// that differs beyond deputy grants is acted on in full.
+    Periodic,
 }
 
 /// What one settled batch of room changes asks for.
@@ -1415,8 +1435,13 @@ struct PassTiming {
     /// Retry of a pass that left work undone, doubling to `retry_max`.
     retry_min: std::time::Duration,
     retry_max: std::time::Duration,
-    /// The second retraction pass after one a ban asked for.
-    retract_follow_up: std::time::Duration,
+    /// The retraction pass's repeat (`RETRACT_TICK`).
+    retract_tick: std::time::Duration,
+    /// Test seams: the retraction pass, or the runner itself, panics.
+    #[cfg(test)]
+    panic_retract: bool,
+    #[cfg(test)]
+    panic_runner: bool,
 }
 
 impl PassTiming {
@@ -1424,7 +1449,11 @@ impl PassTiming {
         sweep_min_interval: SWEEP_MIN_INTERVAL,
         retry_min: PASS_RETRY_MIN,
         retry_max: PASS_RETRY_MAX,
-        retract_follow_up: RETRACT_FOLLOW_UP,
+        retract_tick: RETRACT_TICK,
+        #[cfg(test)]
+        panic_retract: false,
+        #[cfg(test)]
+        panic_runner: false,
     };
 }
 
@@ -1456,6 +1485,8 @@ struct RosterEvents {
     repair_min_interval: std::time::Duration,
     passes: PassTiming,
     counters: Arc<PassCounters>,
+    /// The permanent drift read's interval (`DRIFT_READ_INTERVAL`).
+    drift_read: std::time::Duration,
     /// The deputy re-read stopgap's interval, or `None` when the stream
     /// reports deputy grants (see `DEPUTY_REREAD_STOPGAP`).
     deputy_reread: Option<std::time::Duration>,
@@ -1475,47 +1506,54 @@ enum RosterTimer {
 /// revoked deputy would keep the deputy exemptions until the reader next
 /// reconnects, which in a busy room can be days. The old roster poll re-read
 /// grants every ten minutes; this re-reads them at the same interval, so
-/// nothing is worse than before. The read is merged (`merged_with`): it takes
-/// deputy grants for every member, and for members no event has touched since
-/// the last resync, the rest of the row too. A deputy change publishes the
-/// roster and runs a sponsor sweep (the inviter alert reads deputy standing);
-/// a difference beyond deputy grants means the roster drifted from the room,
-/// and is acted on in full.
+/// nothing is worse than before. It only shortens the periodic read
+/// (`ReadKind::Periodic`), which runs at `DRIFT_READ_INTERVAL` without it. The
+/// read is merged (`merged_with`): it takes deputy grants for every member,
+/// and for members no event has touched since the last resync, the rest of
+/// the row too. A deputy change publishes the roster and runs a sponsor sweep
+/// (the inviter alert reads deputy standing); a difference beyond deputy grants
+/// means the roster drifted from the room, and is acted on in full.
 const DEPUTY_REREAD_STOPGAP: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// The periodic read's interval: the drift read, shortened by the deputy
+/// stopgap while it is on.
+fn periodic_read(
+    drift: std::time::Duration,
+    deputies: Option<std::time::Duration>,
+) -> std::time::Duration {
+    deputies.map_or(drift, |every| every.min(drift))
+}
+
 impl RosterEvents {
+    /// Returns an error if the passes stopped: the service then exits and
+    /// restarts (with backoff) rather than respawning them in a loop.
     async fn run(
         self,
         mut inputs: mpsc::UnboundedReceiver<RosterInput>,
         feedback: mpsc::WeakUnboundedSender<RosterInput>,
         mut snapshot: crate::river_action::RosterSnapshot,
-    ) {
+    ) -> std::result::Result<(), String> {
         let pending = Arc::new(std::sync::Mutex::new(PendingPasses::default()));
         // Capacity one: a wake-up already queued covers any number more.
-        let spawn_runner = || {
-            let (wake, woken) = mpsc::channel::<()>(1);
-            let runner = tokio::spawn(run_passes(
-                self.config.clone(),
-                self.state.clone(),
-                self.members.clone(),
-                self.sponsor.clone(),
-                pending.clone(),
-                woken,
-                self.passes,
-                self.counters.clone(),
-            ));
-            (wake, runner)
-        };
-        let (mut wake, mut runner) = spawn_runner();
+        let (wake, woken) = mpsc::channel::<()>(1);
+        let mut runner = tokio::spawn(run_passes(
+            self.config.clone(),
+            self.state.clone(),
+            self.members.clone(),
+            self.sponsor.clone(),
+            pending.clone(),
+            woken,
+            self.passes,
+            self.counters.clone(),
+        ));
         // A failed resync is retried, with backoff, until one succeeds.
         // Changes keep being applied to the last good roster meanwhile.
         let mut retry: Option<(tokio::time::Instant, std::time::Duration)> = None;
         let mut confirm_at: Option<tokio::time::Instant> = None;
         let mut repair_at: Option<tokio::time::Instant> = None;
         let mut last_repair: Option<tokio::time::Instant> = None;
-        let mut deputies_at = self
-            .deputy_reread
-            .map(|every| tokio::time::Instant::now() + every);
+        let mut periodic_at =
+            tokio::time::Instant::now() + periodic_read(self.drift_read, self.deputy_reread);
         // Bumped by every resync; a merged read started before one is stale.
         let mut epoch: u64 = 0;
         // Merged reads running now, so a timer never starts a second.
@@ -1525,17 +1563,27 @@ impl RosterEvents {
                 retry.map(|(at, _)| (at, RosterTimer::Retry)),
                 confirm_at.map(|at| (at, RosterTimer::Read(ReadKind::Confirm))),
                 repair_at.map(|at| (at, RosterTimer::Read(ReadKind::Repair))),
-                deputies_at.map(|at| (at, RosterTimer::Read(ReadKind::Deputies))),
+                Some((periodic_at, RosterTimer::Read(ReadKind::Periodic))),
             ]
             .into_iter()
             .flatten()
             .min_by_key(|(at, _)| *at);
-            let first = match timer {
-                Some((at, kind)) => tokio::select! {
-                    input = inputs.recv() => input.map(Ok),
-                    () = tokio::time::sleep_until(at) => Some(Err(kind)),
-                },
-                None => inputs.recv().await.map(Ok),
+            let (at, kind) = timer.unwrap_or((periodic_at, RosterTimer::Read(ReadKind::Periodic)));
+            let first = tokio::select! {
+                input = inputs.recv() => input.map(Ok),
+                () = tokio::time::sleep_until(at) => Some(Err(kind)),
+                // One long-lived task runs every pass, and each pass runs in
+                // its own task, so a pass that panics is retried by the
+                // runner. If the runner itself stopped, nothing would run
+                // again: end, so the service exits and restarts with a fresh
+                // roster (with backoff) rather than respawning it in a loop.
+                ended = &mut runner => {
+                    let reason = match ended {
+                        Err(error) => format!("{error}"),
+                        Ok(()) => "it returned".to_owned(),
+                    };
+                    return Err(format!("the room-change passes stopped ({reason})"));
+                }
             };
             let Some(first) = first else { break };
             let mut batch = Vec::new();
@@ -1549,10 +1597,9 @@ impl RosterEvents {
                             repair_at = None;
                             last_repair = Some(tokio::time::Instant::now());
                         }
-                        ReadKind::Deputies => {
-                            deputies_at = self
-                                .deputy_reread
-                                .map(|every| tokio::time::Instant::now() + every)
+                        ReadKind::Periodic => {
+                            periodic_at = tokio::time::Instant::now()
+                                + periodic_read(self.drift_read, self.deputy_reread)
                         }
                     }
                     if !in_flight.contains(&kind) {
@@ -1608,29 +1655,6 @@ impl RosterEvents {
                     .unwrap_or_else(tokio::time::Instant::now);
                 repair_at = Some(earliest.max(tokio::time::Instant::now()));
             }
-            // One long-lived task runs every pass, so if it stopped (a panic
-            // in a pass), nothing would run again: say so, start another, and
-            // give it every pass, since what the dead one held is lost.
-            if runner.is_finished() {
-                let reason = match (&mut runner).await {
-                    Err(error) => format!("{error}"),
-                    Ok(()) => "it returned".to_owned(),
-                };
-                tracing::error!(%reason, "the room-change passes stopped; restarting them");
-                crate::alarm::record(
-                    crate::alarm::AlarmKind::RosterPassesStopped,
-                    &format!("the room-change passes stopped ({reason}); restarted"),
-                );
-                (wake, runner) = spawn_runner();
-                {
-                    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-                    pending.retract = true;
-                    pending.reban = true;
-                    pending.sweep = true;
-                    pending.roster = Some(snapshot.roster());
-                }
-                let _ = wake.try_send(());
-            }
             self.act(&snapshot, outcome.work, &pending, &wake).await;
             if closed {
                 break;
@@ -1639,11 +1663,35 @@ impl RosterEvents {
         // Let the passes already asked for finish.
         drop(wake);
         let _ = runner.await;
+        Ok(())
     }
 
     /// Read the member list outside the loop and send it back as a `Read`.
+    /// A task that ends without a result (a panic) still sends one, a
+    /// failure, so the kind is never left marked as running.
     fn start_read(&self, kind: ReadKind, epoch: u64, feedback: mpsc::UnboundedSender<RosterInput>) {
+        struct Reply(Option<(ReadKind, u64, mpsc::UnboundedSender<RosterInput>)>);
+        impl Reply {
+            fn send(
+                &mut self,
+                result: std::result::Result<crate::river_action::RosterSnapshot, String>,
+            ) {
+                if let Some((kind, epoch, feedback)) = self.0.take() {
+                    let _ = feedback.send(RosterInput::Read {
+                        kind,
+                        epoch,
+                        result,
+                    });
+                }
+            }
+        }
+        impl Drop for Reply {
+            fn drop(&mut self) {
+                self.send(Err("the read ended without a result".to_owned()));
+            }
+        }
         let config = self.config.clone();
+        let mut reply = Reply(Some((kind, epoch, feedback)));
         tokio::spawn(async move {
             let result = crate::river_action::fetch_roster_snapshot(
                 &config.river,
@@ -1651,11 +1699,7 @@ impl RosterEvents {
             )
             .await
             .map_err(|error| format!("{error:#}"));
-            let _ = feedback.send(RosterInput::Read {
-                kind,
-                epoch,
-                result,
-            });
+            reply.send(result);
         });
     }
 
@@ -1697,14 +1741,16 @@ impl RosterEvents {
                     .await
                     {
                         Ok(fresh) => {
-                            let gone = departed_between(snapshot, &fresh);
                             let earlier = std::mem::take(&mut outcome.work.departed);
                             *snapshot = fresh;
                             *epoch += 1;
-                            // Whatever came before is in the read.
+                            // Whatever came before is in the read. A member
+                            // it no longer lists is counted absent by the
+                            // name registry's own full-read rule
+                            // (`record_roster_nicknames`), never departed on
+                            // one read.
                             outcome.work = RosterWork::after_resync();
                             outcome.work.departed = earlier;
-                            outcome.work.departed.extend(gone);
                             outcome.read = Some(true);
                             outcome.confirm = true;
                         }
@@ -1722,6 +1768,12 @@ impl RosterEvents {
                         }
                     }
                 }
+                RosterInput::Missed => {
+                    outcome.read_wanted = true;
+                    outcome.work.retract = true;
+                    outcome.work.reban = true;
+                    outcome.work.sweep = true;
+                }
                 RosterInput::Read {
                     kind,
                     epoch: read_epoch,
@@ -1735,17 +1787,19 @@ impl RosterEvents {
                         Ok(fresh) => fresh,
                         Err(error) => {
                             tracing::warn!(?kind, %error, "roster read failed");
-                            // The deputy re-read has its own next tick.
-                            outcome.merge_failed |= kind != ReadKind::Deputies;
+                            // The periodic read has its own next tick.
+                            outcome.merge_failed |= kind != ReadKind::Periodic;
                             continue;
                         }
                     };
-                    let merged = snapshot.merged_with(&fresh);
+                    // Only the periodic read may drop a row: a confirming or
+                    // repair read soon after a resync may be served from an
+                    // older copy of the room than the resync was.
+                    let merged = snapshot.merged_with(&fresh, kind != ReadKind::Periodic);
                     if merged.same_rows(snapshot) {
                         continue;
                     }
                     let drift = !merged.same_rows_except_deputies(snapshot);
-                    let gone = departed_between(snapshot, &merged);
                     *snapshot = merged;
                     if drift {
                         tracing::info!(
@@ -1756,7 +1810,6 @@ impl RosterEvents {
                         let earlier = std::mem::take(&mut outcome.work);
                         outcome.work = RosterWork::after_resync();
                         outcome.work.departed = earlier.departed;
-                        outcome.work.departed.extend(gone);
                     } else {
                         tracing::info!(?kind, "deputy standing changed");
                         // The inviter alert in a sweep reads deputy standing,
@@ -1882,33 +1935,16 @@ impl RosterEvents {
     }
 }
 
-/// Keys `before` held that `after` does not: members a full read no longer
-/// lists, for the name registry's departure clock.
-fn departed_between(
-    before: &crate::river_action::RosterSnapshot,
-    after: &crate::river_action::RosterSnapshot,
-) -> Vec<String> {
-    let after = after.keys();
-    before
-        .keys()
-        .into_iter()
-        .filter(|key| !after.contains(key))
-        .collect()
-}
-
 /// When one pass runs next, and how long its retry waits.
 #[derive(Debug, Default)]
 struct PassSchedule {
     due: Option<tokio::time::Instant>,
     backoff: Option<std::time::Duration>,
-    /// Run once more, `retract_follow_up` after the next success.
-    follow_up: bool,
 }
 
 impl PassSchedule {
-    fn request(&mut self, now: tokio::time::Instant, follow_up: bool) {
+    fn request(&mut self, now: tokio::time::Instant) {
         self.due = Some(now);
-        self.follow_up |= follow_up;
     }
 
     fn is_due(&self, now: tokio::time::Instant) -> bool {
@@ -1916,14 +1952,18 @@ impl PassSchedule {
     }
 
     /// Record a run. `finished` is false when the pass left work undone: it
-    /// runs again after a backoff.
-    fn ran(&mut self, finished: bool, now: tokio::time::Instant, timing: &PassTiming) {
+    /// runs again after a backoff. A finished pass runs again `repeat` later,
+    /// if given.
+    fn ran(
+        &mut self,
+        finished: bool,
+        now: tokio::time::Instant,
+        timing: &PassTiming,
+        repeat: Option<std::time::Duration>,
+    ) {
         if finished {
             self.backoff = None;
-            self.due = None;
-            if std::mem::take(&mut self.follow_up) {
-                self.due = Some(now + timing.retract_follow_up);
-            }
+            self.due = repeat.map(|every| now + every);
         } else {
             let wait = self
                 .backoff
@@ -1935,6 +1975,25 @@ impl PassSchedule {
     }
 }
 
+/// Run one pass in its own task, so a panic in it is a pass that left work
+/// undone (retried on the backoff), not the end of every pass.
+async fn isolated_pass(
+    name: &'static str,
+    pass: impl std::future::Future<Output = bool> + Send + 'static,
+) -> bool {
+    match tokio::spawn(pass).await {
+        Ok(finished) => finished,
+        Err(error) => {
+            tracing::error!(pass = name, %error, "a room-change pass failed; retrying it later");
+            crate::alarm::raise(
+                crate::alarm::AlarmKind::RosterPassesStopped,
+                &format!("the {name} pass failed ({error}); it is retried"),
+            );
+            false
+        }
+    }
+}
+
 /// Run the passes room changes ask for, one at a time, in a fixed order:
 /// retraction, then the re-ban pass, then the sponsor sweep (after the re-ban
 /// pass, so a key it just banned is in the abuse record before sponsorship
@@ -1942,11 +2001,11 @@ impl PassSchedule {
 ///
 /// Requests made while a pass runs are merged, so a burst of batches costs one
 /// pass of each kind, and a sweep runs at most once per `sweep_min_interval`.
-/// A retraction or re-ban pass that leaves work undone stays pending and runs
-/// again after a backoff (`PassSchedule::ran`), on the roster it last had: the
-/// old roster poll was also the retry of these passes, and this replaces that.
-/// A retraction a ban asked for runs once more `retract_follow_up` later, for
-/// replies that were in flight when the ban landed.
+/// A retraction or re-ban pass that leaves work undone (or panics) stays
+/// pending and runs again after a backoff (`PassSchedule::ran`), on the roster
+/// it last had: the old roster poll was also the retry of these passes, and
+/// this replaces that. The retraction pass also repeats every `retract_tick`
+/// (`RETRACT_TICK`).
 #[allow(clippy::too_many_arguments)]
 async fn run_passes(
     config: Arc<Config>,
@@ -1992,11 +2051,15 @@ async fn run_passes(
             swept_roster = roster;
         }
         let now = tokio::time::Instant::now();
+        #[cfg(test)]
+        if timing.panic_runner {
+            panic!("test seam: the runner panics");
+        }
         if taken.retract {
-            retract.request(now, true);
+            retract.request(now);
         }
         if taken.reban {
-            reban.request(now, false);
+            reban.request(now);
         }
         // A member banned by anyone, including by hand with the owner key, is
         // learned about here: River emits no delete event for the messages a
@@ -2009,13 +2072,26 @@ async fn run_passes(
                 .iter()
                 .map(|(id, _)| id.clone())
                 .collect();
-            let finished = retract_for_recorded_bans(&config, &state, &present).await;
-            retract.ran(finished, tokio::time::Instant::now(), &timing);
+            let (config, state) = (config.clone(), state.clone());
+            let finished = isolated_pass("retraction", async move {
+                #[cfg(test)]
+                if timing.panic_retract {
+                    panic!("test seam: the retraction pass panics");
+                }
+                retract_for_recorded_bans(&config, &state, &present).await
+            })
+            .await;
+            let tick = Some(timing.retract_tick);
+            retract.ran(finished, tokio::time::Instant::now(), &timing, tick);
             counters.retract.fetch_add(1, SeqCst);
         }
         if reban.is_due(now) {
-            let finished = reban_fallen_off(&config, &state, &swept_roster).await;
-            reban.ran(finished, tokio::time::Instant::now(), &timing);
+            let (config, state, roster) = (config.clone(), state.clone(), swept_roster.clone());
+            let finished = isolated_pass("re-ban", async move {
+                reban_fallen_off(&config, &state, &roster).await
+            })
+            .await;
+            reban.ran(finished, tokio::time::Instant::now(), &timing, None);
             counters.reban.fetch_add(1, SeqCst);
         }
         sweep_waiting |= taken.sweep;
@@ -2025,10 +2101,18 @@ async fn run_passes(
             sweep_waiting = false;
             last_sweep = Some(tokio::time::Instant::now());
             // Silent.
-            if let Some(sponsor) = &sponsor {
-                sponsor
-                    .sweep(&config, &state, &members, &swept_roster)
-                    .await;
+            if let Some(sponsor) = sponsor.clone() {
+                let (config, state, members, roster) = (
+                    config.clone(),
+                    state.clone(),
+                    members.clone(),
+                    swept_roster.clone(),
+                );
+                isolated_pass("sponsor sweep", async move {
+                    sponsor.sweep(&config, &state, &members, &roster).await;
+                    true
+                })
+                .await;
             }
             counters.sweep.fetch_add(1, SeqCst);
         }
@@ -9550,7 +9634,7 @@ mod tests {
     fn unclassified_message_receipt_is_logged_at_info() {
         let source = include_str!("runtime.rs");
         let production = source
-            .split("#[cfg(test)]")
+            .split("\nmod tests {")
             .next()
             .expect("there is a production section above the tests");
         let message = production
@@ -9611,7 +9695,7 @@ mod tests {
     fn every_model_call_goes_through_the_meter() {
         let source = include_str!("runtime.rs");
         let production = source
-            .split("#[cfg(test)]")
+            .split("\nmod tests {")
             .next()
             .expect("there is a production section above the tests");
 
@@ -9721,7 +9805,7 @@ mod tests {
     fn the_queue_drain_stops_when_the_gate_says_suppress() {
         let source = include_str!("runtime.rs");
         let production = source
-            .split("#[cfg(test)]")
+            .split("\nmod tests {")
             .next()
             .expect("there is a production section above the tests");
         let arm = production
@@ -11099,8 +11183,10 @@ mod tests {
         in_order(
             &refresh,
             &[
-                "reban_fallen_off(&config,&state,&swept_roster).await;",
-                ".sweep(&config,&state,&members,&swept_roster)",
+                "swept_roster.clone()",
+                "reban_fallen_off(&config,&state,&roster).await",
+                "swept_roster.clone(),",
+                "sponsor.sweep(&config,&state,&members,&roster).await;",
             ],
         );
     }
@@ -12711,10 +12797,10 @@ mod tests {
         in_order(
             &fetched,
             &[
-                "iftaken.retract{retract.request(now,true);}",
+                "iftaken.retract{retract.request(now);}",
                 "ifretract.is_due(now){",
-                "letfinished=retract_for_recorded_bans(&config,&state,&present).await;",
-                "retract.ran(finished,",
+                "retract_for_recorded_bans(&config,&state,&present).await",
+                "retract.ran(finished,tokio::time::Instant::now(),&timing,tick);",
             ],
         );
         let recorded = code_between(
@@ -13271,7 +13357,7 @@ mod tests {
         ));
         // A ban retracts through the room-change pass; expiry is on a clock.
         let pass = code_between(&code, "asyncfnrun_passes(", "asyncfnlocal_expiry_loop(");
-        assert!(pass.contains("retract_for_recorded_bans(&config,&state,&present).await;"));
+        assert!(pass.contains("retract_for_recorded_bans(&config,&state,&present).await"));
         let expiry = code_between(
             &code,
             "asyncfnlocal_expiry_loop(",
@@ -18178,7 +18264,7 @@ esac
             struct Events {
                 live: Live,
                 inputs: mpsc::UnboundedSender<RosterInput>,
-                task: tokio::task::JoinHandle<()>,
+                task: tokio::task::JoinHandle<std::result::Result<(), String>>,
                 counters: Arc<PassCounters>,
             }
 
@@ -18235,6 +18321,7 @@ esac
             struct Tuning {
                 confirm_after: std::time::Duration,
                 repair_min_interval: std::time::Duration,
+                drift_read: std::time::Duration,
                 deputy_reread: Option<std::time::Duration>,
                 passes: PassTiming,
             }
@@ -18244,12 +18331,15 @@ esac
                     Self {
                         confirm_after: std::time::Duration::from_secs(3600),
                         repair_min_interval: std::time::Duration::ZERO,
+                        drift_read: std::time::Duration::from_secs(3600),
                         deputy_reread: None,
                         passes: PassTiming {
                             sweep_min_interval: std::time::Duration::ZERO,
                             retry_min: std::time::Duration::from_millis(50),
                             retry_max: std::time::Duration::from_millis(200),
-                            retract_follow_up: std::time::Duration::from_secs(3600),
+                            retract_tick: std::time::Duration::from_secs(3600),
+                            panic_retract: false,
+                            panic_runner: false,
                         },
                     }
                 }
@@ -18278,6 +18368,7 @@ esac
                         repair_min_interval: tuning.repair_min_interval,
                         passes: tuning.passes,
                         counters: counters.clone(),
+                        drift_read: tuning.drift_read,
                         deputy_reread: tuning.deputy_reread,
                     }
                     .run(
@@ -18306,6 +18397,40 @@ esac
                 }
                 fn resync(&self) {
                     self.inputs.send(RosterInput::Resync).unwrap();
+                }
+                /// Hand the task a merged read's result at once, as if a
+                /// timer had started it and it read `rows`.
+                fn read_now(&self, kind: ReadKind, epoch: u64, rows: serde_json::Value) {
+                    let snapshot = crate::river_action::RosterSnapshot::from_member_list(
+                        &serde_json::to_vec(&rows).unwrap(),
+                    )
+                    .unwrap();
+                    self.inputs
+                        .send(RosterInput::Read {
+                            kind,
+                            epoch,
+                            result: Ok(snapshot),
+                        })
+                        .unwrap();
+                }
+                /// Send a rename and wait for it: every input sent before it
+                /// has then been applied.
+                async fn barrier(&self, id: &str, name: &str) {
+                    self.send(renamed(id, "", name));
+                    self.until("the barrier", |_, r| {
+                        r.nicknames.contains(&(id.to_owned(), name.to_owned()))
+                    })
+                    .await;
+                }
+                /// The targets (verifying keys) `member ban` was called with, in order.
+                fn banned_ids(&self) -> Vec<String> {
+                    std::fs::read_to_string(self.live.control.join("calls.log"))
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| l.split("member ban ").nth(1))
+                        .filter_map(|rest| rest.split_whitespace().nth(1))
+                        .map(str::to_owned)
+                        .collect()
                 }
                 fn set_rows(&self, rows: serde_json::Value) {
                     std::fs::write(
@@ -18710,48 +18835,15 @@ esac
                 assert_eq!(sponsor.sweeps_completed(), 2);
             }
 
-            /// A change the stream's baseline missed (it read the room before
-            /// the resync did) is repaired by the one confirming read, and the
-            /// confirming read is not repeated.
+            /// The confirming read runs once per connect, `confirm_after` after
+            /// the resync, and a member it lists that the stream missed is
+            /// added.
             #[tokio::test]
-            async fn the_confirming_read_repairs_a_change_the_stream_missed() {
+            async fn the_confirming_read_runs_once_and_adds_what_the_stream_missed() {
                 let events = events_tuned(
                     &[("FULLAAAA", false)],
                     None,
-                    std::time::Duration::from_millis(400),
-                    std::time::Duration::ZERO,
-                    None,
-                )
-                .await;
-                events.resync();
-                events
-                    .until("the resync", |_, r| {
-                        r.label_of_key.contains_key("KEYFULLAAAA")
-                    })
-                    .await;
-                // The room gained a member no event will report.
-                events.set_rows(rows(&[("FULLAAAA", false), ("MISSEDBB", false)]));
-                events
-                    .until("the confirming read", |_, r| {
-                        r.label_of_key.contains_key("KEYMISSEDBB")
-                    })
-                    .await;
-                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-                assert_eq!(
-                    events.calls("member list"),
-                    2,
-                    "one confirming read per connect"
-                );
-            }
-
-            /// A confirming read that lists the same members, in River's order
-            /// rather than the order events added them, asks for no passes.
-            #[tokio::test]
-            async fn a_confirming_read_that_agrees_does_no_work() {
-                let events = events_tuned(
-                    &[("FULLAAAA", false)],
-                    None,
-                    std::time::Duration::from_millis(1500),
+                    std::time::Duration::from_millis(300),
                     std::time::Duration::ZERO,
                     None,
                 )
@@ -18759,14 +18851,39 @@ esac
                 events.set_rows(rows(&[("FULLAAAA", false)]));
                 events.resync();
                 events
+                    .until_calls("member list", 2, "the confirming read")
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                assert_eq!(
+                    events.calls("member list"),
+                    2,
+                    "one confirming read per connect"
+                );
+                // What it adds, given deterministically.
+                events.read_now(
+                    ReadKind::Confirm,
+                    1,
+                    rows(&[("FULLAAAA", false), ("MISSEDBB", false)]),
+                );
+                events
+                    .until("the merged read", |_, r| {
+                        r.label_of_key.contains_key("KEYMISSEDBB")
+                    })
+                    .await;
+            }
+
+            /// A confirming read that lists the same members, in River's order
+            /// rather than the order events added them, asks for no passes.
+            #[tokio::test]
+            async fn a_confirming_read_that_agrees_does_no_work() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                events.set_rows(rows(&[("FULLAAAA", false)]));
+                events.resync();
+                events
                     .until("the resync", |_, r| {
                         r.label_of_key.contains_key("KEYFULLAAAA")
                     })
                     .await;
-                events.quiet().await;
-                // The join the stream reports is also in the room's own list,
-                // ahead of the member already there.
-                events.set_rows(rows(&[("JOINEDBB", false), ("FULLAAAA", false)]));
                 events.send(joined("JOINEDBB", "invited", false));
                 events
                     .until("the join", |_, r| {
@@ -18774,26 +18891,38 @@ esac
                     })
                     .await;
                 events.quiet().await;
-                assert_eq!(
-                    events.calls("member list"),
+                let (bans, retracts, rebans) =
+                    (events.calls("bans"), events.retracts(), events.rebans());
+                // The join is also in the room's own list, ahead of the
+                // member already there.
+                events.read_now(
+                    ReadKind::Confirm,
                     1,
-                    "the confirm is still to come"
+                    rows(&[("JOINEDBB", false), ("FULLAAAA", false)]),
                 );
-                // The join's own re-ban pass reads the ban list; count after it.
-                let bans_before = events.calls("bans");
-                tokio::time::timeout(std::time::Duration::from_secs(20), async {
-                    while events.calls("member list") < 2 {
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("the confirming read");
+                events.barrier("FULLAAAA", "Marker").await;
                 events.quiet().await;
-                assert_eq!(
-                    events.calls("bans"),
-                    bans_before,
-                    "an agreeing confirm reads no ban list"
-                );
+                assert_eq!(events.calls("bans"), bans, "no ban list read");
+                assert_eq!((events.retracts(), events.rebans()), (retracts, rebans));
+            }
+
+            /// A read started before the last resync is older than the roster:
+            /// it is dropped whole.
+            #[tokio::test]
+            async fn a_read_older_than_the_last_resync_is_dropped() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                events.set_rows(rows(&[("FULLAAAA", false)]));
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                events.read_now(ReadKind::Periodic, 0, rows(&[("STALEBBB", false)]));
+                events.barrier("FULLAAAA", "Marker").await;
+                let roster = events.live.roster.read().await.clone();
+                assert!(roster.label_of_key.contains_key("KEYFULLAAAA"));
+                assert!(!roster.label_of_key.contains_key("KEYSTALEBBB"));
             }
 
             /// A member held back at their join (no nickname record) was not
@@ -18908,8 +19037,33 @@ esac
                     .await;
             }
 
+            /// The drift read is permanent: with the deputy stopgap off (the
+            /// stream reports deputy grants), it still reads the room on its
+            /// interval and takes a member no event reported.
+            #[tokio::test]
+            async fn the_drift_read_runs_when_the_stream_carries_deputies() {
+                let mut tuning = Tuning::default();
+                tuning.deputy_reread = None;
+                tuning.drift_read = std::time::Duration::from_millis(300);
+                let events = events_with(&[("FULLAAAA", false)], None, tuning).await;
+                events.set_rows(rows(&[("FULLAAAA", false)]));
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                events.set_rows(rows(&[("FULLAAAA", false), ("LATEBBBB", false)]));
+                events
+                    .until("the drift read", |_, r| {
+                        r.label_of_key.contains_key("KEYLATEBBBB")
+                    })
+                    .await;
+            }
+
             /// A re-ban that fails is retried on a backoff, with no room event
-            /// and no resync: the old poll was this pass's retry.
+            /// and no resync: the old poll was this pass's retry. The retry
+            /// succeeds, and the pass then stops.
             #[tokio::test]
             async fn a_failed_reban_is_retried() {
                 let events = events(&[("FULLAAAA", false)], None).await;
@@ -18922,18 +19076,24 @@ esac
                     .until_count("the first re-ban pass", Events::rebans, 1)
                     .await;
                 assert!(events.calls("member ban") >= 1, "it tried");
-                let reads = events.calls("member list");
                 std::fs::remove_file(control.join("ban_getroom_timeout")).unwrap();
-                events.until_count("the retry", Events::rebans, 2).await;
+                let tried = events.calls("member ban");
                 events
-                    .until_calls("member ban", 2, "the retry sends the ban again")
+                    .until_calls("member ban", tried + 1, "the retry sends the ban again")
                     .await;
+                let passes = events.rebans();
+                // A finished pass is not retried (the backoff is 50-200 ms).
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                assert!(
+                    events.rebans() <= passes + 1,
+                    "the retry succeeded, so the pass stopped"
+                );
+                assert_eq!(events.calls("member ban"), tried + 1);
                 assert_eq!(
                     events.retracts(),
                     1,
                     "the retry is the re-ban pass alone, not a resync"
                 );
-                let _ = reads;
             }
 
             /// More banned keys back than one pass takes all get re-banned:
@@ -18957,6 +19117,11 @@ esac
                 // The last ban is sent inside the second pass, which counts
                 // only when it ends: wait for that, never read it at once.
                 events.until_count("a second pass", Events::rebans, 2).await;
+                let mut banned = events.banned_ids();
+                banned.sort();
+                let mut expected: Vec<String> = ids.iter().map(|id| format!("KEY{id}")).collect();
+                expected.sort();
+                assert_eq!(banned, expected, "each key once, none missed");
             }
 
             /// A retraction pass whose ban-list read fails runs again.
@@ -18971,44 +19136,135 @@ esac
                     .await;
             }
 
-            /// A retraction a ban asked for runs once more a while later, for
-            /// a reply that was still in flight when the ban landed, and only
-            /// once.
+            /// A merged read that fails is retried (as a repair read), and the
+            /// retry is merged in.
             #[tokio::test]
-            async fn a_ban_retraction_runs_once_more_later() {
+            async fn a_failed_merged_read_is_retried() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                events.set_rows(rows(&[("FULLAAAA", false)]));
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYFULLAAAA")
+                    })
+                    .await;
+                std::fs::write(events.live.control.join("members_fail"), "1").unwrap();
+                events.set_rows(rows(&[("FULLAAAA", false), ("GHOSTBBB", false)]));
+                // A rename of a member the roster never held asks for a read.
+                events.send(renamed("GHOSTBBB", "", "Ghost"));
+                events
+                    .until("the retried read", |_, r| {
+                        r.label_of_key.contains_key("KEYGHOSTBBB")
+                    })
+                    .await;
+                assert_eq!(events.calls("member list"), 3, "resync, failed, retried");
+            }
+
+            /// The retraction pass runs again every `retract_tick` with no room
+            /// event, for a reply to a banned member posted any time after the
+            /// ban; a ban still runs it at once.
+            #[tokio::test]
+            async fn the_retraction_pass_repeats_on_its_tick() {
                 let mut tuning = Tuning::default();
-                tuning.passes.retract_follow_up = std::time::Duration::from_millis(300);
+                tuning.passes.retract_tick = std::time::Duration::from_millis(300);
                 let events = events_with(&[("FULLAAAA", false)], None, tuning).await;
                 events.resync();
-                // The resync's own retraction and its follow-up.
                 events
-                    .until_count("the resync's passes", Events::retracts, 2)
+                    .until_count("the resync's pass and two ticks", Events::retracts, 3)
+                    .await;
+                let mut tuning = Tuning::default();
+                tuning.passes.retract_tick = std::time::Duration::from_secs(3600);
+                let events = events_with(&[("FULLAAAA", false)], None, tuning).await;
+                events.resync();
+                events
+                    .until_count("the resync's pass", Events::retracts, 1)
                     .await;
                 events.send(ban("ban_added", "BADBBBBB"));
                 events
-                    .until_count("the ban's pass", Events::retracts, 3)
+                    .until_count("the ban's pass", Events::retracts, 2)
                     .await;
-                events
-                    .until_count("its follow-up", Events::retracts, 4)
-                    .await;
-                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
-                assert_eq!(events.retracts(), 4, "one follow-up, not a cycle");
             }
 
-            /// A merged read (here the confirming one) served from an older
-            /// copy of the room cannot drop a member an event added, nor
-            /// restore one an event removed. It still takes deputy grants.
+            /// The pass schedule: the backoff doubles to its cap while a pass
+            /// leaves work undone, resets when it finishes, and a finished
+            /// pass repeats only if asked to.
+            #[test]
+            fn the_pass_schedule_backs_off_and_repeats() {
+                let timing = Tuning::default().passes;
+                let ms = std::time::Duration::from_millis;
+                let now = tokio::time::Instant::now();
+                let mut schedule = PassSchedule::default();
+                assert!(!schedule.is_due(now));
+                schedule.request(now);
+                assert!(schedule.is_due(now));
+                let mut waits = Vec::new();
+                for _ in 0..4 {
+                    schedule.ran(false, now, &timing, Some(ms(5000)));
+                    waits.push(schedule.due.unwrap() - now);
+                }
+                assert_eq!(waits, [ms(50), ms(100), ms(200), ms(200)]);
+                schedule.ran(true, now, &timing, None);
+                assert_eq!(schedule.due, None, "finished, no repeat");
+                schedule.ran(false, now, &timing, None);
+                assert_eq!(schedule.due, Some(now + ms(50)), "the backoff reset");
+                schedule.ran(true, now, &timing, Some(ms(5000)));
+                assert_eq!(schedule.due, Some(now + ms(5000)), "the repeat");
+                assert_eq!(schedule.backoff, None);
+            }
+
+            /// A pass that panics is a pass that left work undone: it is
+            /// alarmed and retried, and the passes after it still run.
+            #[tokio::test]
+            async fn a_panicking_pass_is_retried_and_starves_nothing() {
+                let mut tuning = Tuning::default();
+                tuning.passes.panic_retract = true;
+                let events = events_with(&[("FULLAAAA", false)], None, tuning).await;
+                seed_banned_in(&events.live.state, "PROVAAAA", Duration::minutes(30));
+                events.set_rows(rows(&[("FULLAAAA", false), ("PROVAAAA", true)]));
+                events.resync();
+                events
+                    .until_calls("member ban", 1, "the re-ban pass after it runs")
+                    .await;
+                events
+                    .until_count("the retraction retried", Events::retracts, 3)
+                    .await;
+                assert!(!events.task.is_finished(), "the roster task carries on");
+                assert!(crate::alarm::count(crate::alarm::AlarmKind::RosterPassesStopped) >= 1);
+            }
+
+            /// The runner itself stopping ends the roster task with the
+            /// reason, so the service exits and restarts (`roster_task_ended`),
+            /// rather than respawning it in a loop.
+            #[tokio::test]
+            async fn a_stopped_runner_ends_the_roster_task() {
+                let mut tuning = Tuning::default();
+                tuning.passes.panic_runner = true;
+                let mut events = events_with(&[("FULLAAAA", false)], None, tuning).await;
+                events.set_rows(rows(&[("FULLAAAA", false)]));
+                events.resync();
+                let ended =
+                    tokio::time::timeout(std::time::Duration::from_secs(20), &mut events.task)
+                        .await
+                        .expect("the roster task ends");
+                let reason = ended.unwrap().unwrap_err();
+                assert!(reason.contains("passes stopped"), "{reason}");
+                // A later batch would have hit it too: one exit, no respawn.
+                let error = roster_task_ended(Ok(Err(reason)));
+                assert!(format!("{error}").contains("passes stopped"));
+            }
+
+            /// A merged read served from an older copy of the room cannot drop
+            /// a member an event added, nor restore one an event removed. It
+            /// still takes deputy grants. A confirming read cannot drop a row
+            /// the resync listed either; the periodic read can.
             #[tokio::test]
             async fn an_older_read_cannot_undo_an_event() {
-                let events = events_tuned(
-                    &[("FULLAAAA", false)],
-                    None,
-                    std::time::Duration::from_millis(300),
-                    std::time::Duration::ZERO,
-                    None,
-                )
-                .await;
-                events.set_rows(rows(&[("FULLAAAA", false), ("GONEBBBB", false)]));
+                let events = events(&[("FULLAAAA", false)], None).await;
+                events.set_rows(rows(&[
+                    ("FULLAAAA", false),
+                    ("GONEBBBB", false),
+                    ("STAYDDDD", false),
+                ]));
                 events.resync();
                 events
                     .until("the resync", |_, r| {
@@ -19023,9 +19279,10 @@ esac
                             && !r.label_of_key.contains_key("KEYGONEBBBB")
                     })
                     .await;
-                // The older copy: no BACKCCCC, GONEBBBB still there, and a
-                // deputy grant to FULLAAAA as a marker that it was merged.
-                events.set_rows(serde_json::json!([
+                // The older copy: no BACKCCCC, GONEBBBB still there, no
+                // STAYDDDD, and a deputy grant to FULLAAAA as a marker that
+                // it was merged.
+                let older = serde_json::json!([
                     {"member_id": "FULLAAAA", "nickname": "FULLAAAA",
                      "deputized_by": ["OWNER001"], "provisional": false,
                      "verifying_key": "KEYFULLAAAA", "invited_by": "OWNER001",
@@ -19033,19 +19290,68 @@ esac
                     {"member_id": "GONEBBBB", "nickname": "GONEBBBB", "deputized_by": [],
                      "provisional": false, "verifying_key": "KEYGONEBBBB",
                      "invited_by": "OWNER001", "invited_by_verifying_key": "KEYOWNER001"}
-                ]));
+                ]);
+                events.read_now(ReadKind::Confirm, 1, older.clone());
                 events
                     .until("the merged read", |_, r| r.deputies.contains("FULLAAAA"))
                     .await;
                 let roster = events.live.roster.read().await.clone();
                 assert!(roster.provisional_keys.contains("KEYBACKCCCC"));
                 assert!(!roster.label_of_key.contains_key("KEYGONEBBBB"));
+                assert!(
+                    roster.label_of_key.contains_key("KEYSTAYDDDD"),
+                    "a confirming read only adds"
+                );
+                events.read_now(ReadKind::Periodic, 1, older);
+                events
+                    .until("the periodic read", |_, r| {
+                        !r.label_of_key.contains_key("KEYSTAYDDDD")
+                    })
+                    .await;
+                let roster = events.live.roster.read().await.clone();
+                assert!(roster.provisional_keys.contains("KEYBACKCCCC"));
+                assert!(!roster.label_of_key.contains_key("KEYGONEBBBB"));
             }
 
-            /// A resync that no longer lists a member starts their name
-            /// claim's absence, as a reported removal does.
+            /// An unreadable room change asks for a merged repair read and the
+            /// passes, not a replacing resync: a row the read lacks stays.
             #[tokio::test]
-            async fn a_resync_notes_members_it_no_longer_lists() {
+            async fn a_missed_change_asks_for_a_merged_repair() {
+                let events = events(&[("FULLAAAA", false)], None).await;
+                events.set_rows(rows(&[("FULLAAAA", false), ("STAYDDDD", false)]));
+                events.resync();
+                events
+                    .until("the resync", |_, r| {
+                        r.label_of_key.contains_key("KEYSTAYDDDD")
+                    })
+                    .await;
+                events.quiet().await;
+                let retracts = events.retracts();
+                events.set_rows(rows(&[("FULLAAAA", false), ("LATEBBBB", false)]));
+                events.inputs.send(RosterInput::Missed).unwrap();
+                events
+                    .until("the repair", |_, r| {
+                        r.label_of_key.contains_key("KEYLATEBBBB")
+                    })
+                    .await;
+                assert!(events
+                    .live
+                    .roster
+                    .read()
+                    .await
+                    .label_of_key
+                    .contains_key("KEYSTAYDDDD"));
+                events
+                    .until_count("the passes", Events::retracts, retracts + 1)
+                    .await;
+                assert_eq!(events.calls("member list"), 2, "one read");
+            }
+
+            /// One full read that no longer lists a member is one missed read
+            /// for their name claim, never a departure: a node restart's
+            /// syncing read can miss anyone. Only `member_removed` is.
+            #[tokio::test]
+            async fn one_read_missing_a_member_is_not_a_departure() {
                 let events = events(&[("FULLAAAA", false)], None).await;
                 events.set_rows(rows(&[("FULLAAAA", false), ("GONEBBBB", false)]));
                 events.resync();
@@ -19062,21 +19368,14 @@ esac
                     })
                     .await;
                 let state = &events.live.state;
-                tokio::time::timeout(std::time::Duration::from_secs(20), async {
-                    while state
-                        .nickname_holding(OWNER, "KEYGONEBBBB")
-                        .unwrap()
-                        .and_then(|held| held.missing_since)
-                        .is_none()
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                })
-                .await
-                .expect("the departure is noted");
+                let held = state
+                    .nickname_holding(OWNER, "KEYGONEBBBB")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(held.missed_reads, 1);
                 let later =
                     Utc::now() + Duration::seconds(crate::state::ABSENCE_CONFIRM_SECONDS + 1);
-                assert_eq!(state.confirm_departures(OWNER, later).unwrap(), 1);
+                assert_eq!(state.confirm_departures(OWNER, later).unwrap(), 0);
             }
 
             /// Changes naming members the roster does not hold ask for a
@@ -19262,7 +19561,7 @@ esac
             /// One connection: it starts with a resync; room changes go to the
             /// roster task in order (a foreign room's are dropped), messages to
             /// the moderation queue, an unreadable room change asks for a
-            /// resync, and the end of the stream is a failure.
+            /// repair (`Missed`), and the end of the stream is a failure.
             #[tokio::test]
             async fn a_connection_routes_room_changes_and_messages() {
                 crate::alarm::scoped();
@@ -19296,11 +19595,12 @@ esac
                 while let Ok(input) = roster.try_recv() {
                     got.push(match input {
                         RosterInput::Resync => "resync".to_owned(),
+                        RosterInput::Missed => "missed".to_owned(),
                         RosterInput::Change(change) => format!("change:{}", change.kind()),
                         RosterInput::Read { .. } => "read".to_owned(),
                     });
                 }
-                assert_eq!(got, ["resync", "change:member_added", "resync"]);
+                assert_eq!(got, ["resync", "change:member_added", "missed"]);
                 let Ok(Queued::Event(event)) = queue.try_recv() else {
                     panic!("the message was not queued");
                 };
@@ -19388,6 +19688,11 @@ esac
                     "deputy_reread:(!crate::river_stream::streams_deputies()).then_some(DEPUTY_REREAD_STOPGAP),"
                 ));
                 assert_eq!(DEPUTY_REREAD_STOPGAP, std::time::Duration::from_secs(600));
+                // The drift read is not behind that switch.
+                assert!(code.contains("drift_read:DRIFT_READ_INTERVAL,"));
+                let secs = std::time::Duration::from_secs;
+                assert_eq!(periodic_read(secs(1800), None), secs(1800));
+                assert_eq!(periodic_read(secs(1800), Some(secs(600))), secs(600));
             }
 
             /// A rename of a key the roster never saw join means it missed a
@@ -19537,7 +19842,7 @@ esac
             // The roster task is the shared roster's one writer.
             let production_writes = code.matches(".roster.write()").count()
                 + code.matches("roster.write().await").count();
-            let task = code_between(&code, "implRosterEvents{", "fndeparted_between(");
+            let task = code_between(&code, "implRosterEvents{", "structPassSchedule{");
             assert_eq!(
                 production_writes,
                 task.matches(".roster.write()").count()

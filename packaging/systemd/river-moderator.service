@@ -6,11 +6,11 @@
 Description=River room moderator
 After=network-online.target freenet-gateway.service
 Wants=network-online.target freenet-gateway.service
-# A startup that keeps failing (riverctl too old, say) is not retried forever
-# every 5 s: after 5 failed starts in 10 minutes the unit stays failed, and
-# the alarm each start raised has said why.
-StartLimitIntervalSec=600
-StartLimitBurst=5
+# Never stop restarting: a failure that heals on its own (riverctl replaced
+# by its auto-update, say) must not leave the unit failed until someone runs
+# `reset-failed`. The restarts back off instead (RestartSteps below), and the
+# alarm each failed start raises says why.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -24,7 +24,10 @@ RuntimeDirectory=river-moderator
 UMask=0077
 Environment=RUST_LOG=river_moderator=info
 Restart=on-failure
+# 5 s, growing over 10 restarts to one every 10 minutes (systemd 254+).
 RestartSec=5s
+RestartSteps=10
+RestartMaxDelaySec=10min
 TimeoutStopSec=20s
 
 NoNewPrivileges=yes

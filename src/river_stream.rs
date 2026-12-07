@@ -156,7 +156,8 @@ pub const STREAM_EVENT_KINDS: &str = "messages,reactions,deletes,members,bans,ni
 /// Whether the stream reports deputy grants (freenet/river#1182). riverctl
 /// 0.2.34 has no such kind, so `runtime::DEPUTY_REREAD_STOPGAP` re-reads them
 /// on a timer; adding a `deputies` kind to `STREAM_EVENT_KINDS` (with the
-/// riverctl that emits it) turns that timer off.
+/// riverctl that emits it) turns that stopgap off. The permanent drift read
+/// (`runtime::DRIFT_READ_INTERVAL`) keeps running.
 pub fn streams_deputies() -> bool {
     kinds_include_deputies(STREAM_EVENT_KINDS)
 }
@@ -178,7 +179,7 @@ pub const MIN_EVENTS_RIVERCTL: (u64, u64, u64) = (0, 2, 34);
 /// front of whoever installed the binary, at the moment they installed it.
 ///
 /// A version read as too old fails, with a `RoomEventsUnsupported` alarm. A
-/// version that cannot be read fails at startup (`unreadable_ok` false: a
+/// version that cannot be read fails at startup, with the same alarm (`unreadable_ok` false: a
 /// wrong path or a broken binary belongs in front of whoever installed it),
 /// but not at a reconnect (`unreadable_ok` true), where one failed exec is
 /// not evidence the binary changed; the stream then fails on its own if it
@@ -190,9 +191,13 @@ pub async fn ensure_stream_events_supported(
     let version = match crate::river_action::riverctl_version(config).await {
         Ok(version) => version,
         Err(error) if !unreadable_ok => {
-            return Err(error.context(
-                "cannot read the riverctl version to check for `message stream --events`",
-            ));
+            let error = error
+                .context("cannot read the riverctl version to check for `message stream --events`");
+            crate::alarm::record_fatal(
+                crate::alarm::AlarmKind::RoomEventsUnsupported,
+                &format!("{error:#}. The moderator is stopping."),
+            );
+            return Err(error);
         }
         Err(error) => {
             tracing::warn!(
@@ -218,7 +223,7 @@ pub async fn ensure_stream_events_supported(
         MIN_EVENTS_RIVERCTL.1,
         MIN_EVENTS_RIVERCTL.2,
     );
-    crate::alarm::record(
+    crate::alarm::record_fatal(
         crate::alarm::AlarmKind::RoomEventsUnsupported,
         &format!("{message} The moderator is stopping."),
     );
@@ -892,17 +897,21 @@ mod tests {
         .unwrap()
         .river;
         config.riverctl_path = std::path::PathBuf::from("/nonexistent/riverctl");
+        crate::alarm::scoped();
         assert!(ensure_stream_events_supported(&config, true).await.is_ok());
+        let unsupported = || crate::alarm::count(crate::alarm::AlarmKind::RoomEventsUnsupported);
+        assert_eq!(unsupported(), 0, "a reconnect does not alarm");
         assert!(ensure_stream_events_supported(&config, false)
             .await
             .is_err());
+        assert_eq!(unsupported(), 1, "startup does");
     }
 
-    /// A room change that cannot be read is marked, so the reader resyncs
-    /// rather than carrying on with a roster that missed it. A message that
+    /// A room change that cannot be read is marked, so the reader asks for a
+    /// repair rather than carrying on with a roster that missed it. A message that
     /// cannot be read is not.
     #[tokio::test]
-    async fn a_skipped_room_change_is_marked_for_a_resync() {
+    async fn a_skipped_room_change_is_marked_for_a_repair() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(br#"{"type":"member_removed","room":"O","member":"B"}"#);
         bytes.push(b'\n');

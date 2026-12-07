@@ -86,15 +86,25 @@ updates the name registry. Passes asked for while one runs are merged, and a
 sponsor sweep runs at most once a minute. A re-ban or retraction pass that
 leaves work undone (a ban limit, a ban still settling, a failed send or read,
 more keys than one pass takes) runs again after 30 seconds, doubling to ten
-minutes, the old poll's interval; a retraction a ban asked for runs once more
-five minutes later, for a reply that was still in flight when the ban landed.
+minutes, the old poll's interval. The retraction pass also runs every ten
+minutes, as it did under the poll (one `debug bans` read), for a reply posted to
+a banned member after the ban. A pass that panics is retried the same way; if
+the task running the passes stops, the service exits and restarts.
 A reconnect's read replaces the roster. Every other read is merged into it and
 never undoes what an event reported: one a minute after each reconnect (for a
 change between the stream's starting read and the reconnect's), one when a
-change names a member the roster does not hold (at most one a minute), and the
-deputy stopgap below. A room change the reader cannot parse triggers a full
-read. Room changes go from the reader to the roster task directly, so a slow
-classification never holds them up. The kinds are listed explicitly, never `all`, so a
+change names a member the roster does not hold or the reader cannot parse a
+room change (at most one a minute), and the periodic drift read. The first two
+only add and update rows, since they may be served from an older copy of the
+room than the reconnect's read; the drift read can also drop one. The drift
+read is permanent: every 30 minutes, or every ten while the deputy stopgap
+below is on, whatever event kinds the stream carries, and it acts only on a
+difference. Only a reported `member_removed` counts as a member leaving for the
+name registry; a read that no longer lists someone is one missed read. Room
+changes go from the reader to the roster task directly, so a slow
+classification never holds them up. Room changes can therefore be applied
+ahead of messages still queued for moderation, which only ever removes leniency
+(a member's removal or ban is known before their queued messages are judged). The kinds are listed explicitly, never `all`, so a
 later riverctl cannot add event types the parser rejects. With an older riverctl
 the service stops at startup with the version it needs: there is no polling
 fallback. Install riverctl 0.2.34 before this moderator, and roll the moderator
@@ -105,21 +115,25 @@ Known gaps, none of which riverctl 0.2.34 reports as an event:
 - Deputy grants. Until riverctl emits a `deputies` event kind
   (freenet/river#1182), a TEMPORARY stopgap re-reads `member list` every ten
   minutes, as the old poll did, so a revoked deputy loses the deputy
-  exemptions within ten minutes. The same read checks the roster against the
-  room: a difference beyond deputy grants is acted on as a resync would be.
-  The stopgap turns itself off once `deputies` is added to the reader's event
-  kinds. A grant by a member who leaves stops counting as soon as the removal
+  exemptions within ten minutes. It does this by running the drift read every
+  ten minutes instead of every 30. The stopgap turns itself off once
+  `deputies` is added to the reader's event kinds; the drift read stays. A grant by a member who leaves stops counting as soon as the removal
   is reported, as it does in River.
 - A member's inviter changing while they stay in the room (if the room
   contract allows it).
 - A member's nickname record disappearing while they stay in the room;
   `member list` would then stop listing them.
 
-The last two are picked up by the stopgap's read, or at the next reconnect.
+The last two are picked up by the drift read, or at the next reconnect.
 With an old riverctl the service refuses to start; a riverctl whose version
-cannot be read also stops startup, but not a later reconnect.
+cannot be read also stops startup, but not a later reconnect. Both raise the
+`room_events_unsupported` alarm, and the alarm hook runs to completion before
+the process exits. The packaged unit never gives up restarting: it backs off
+from 5 seconds to one restart every ten minutes (`RestartSteps`,
+`RestartMaxDelaySec`, systemd 254 or later), so a cause that heals on its own,
+such as riverctl's auto-update, needs nobody to run `systemctl reset-failed`.
 
-Besides that stopgap, two things run on a clock, and neither reads the room: name notices
+Besides the drift read, two things run on a clock, and neither reads the room: name notices
 expire six hours after posting, and a member the room reported as removed loses
 their claim to their name once 30 minutes pass without their return. The
 sponsor loop also re-checks the roster's provisional members against the bot's
@@ -285,8 +299,8 @@ The moderator's nudges and warnings are retracted when the message they answer
 is deleted, and when its author is banned. A ban emits no delete event for the
 messages it sweeps, so bans the moderator performs retract at once, and any
 other ban (for example one made by hand with the owner key) is read from the
-room's ban list as soon as the stream reports the ban, again five minutes
-later, and on a retry if the read fails. See
+room's ban list as soon as the stream reports the ban, again every ten minutes,
+and on a retry if the read fails. See
 `docs/THREAT_MODEL.md`, "Retraction of the moderator's replies".
 
 For high-volume rooms, ordinary messages are recorded without a provider call.
