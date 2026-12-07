@@ -853,7 +853,7 @@ impl Sponsor {
 
     /// Real sponsorship needs both switches. A service in shadow or warn mode
     /// must not change the room's membership.
-    fn enforcing(config: &Config) -> bool {
+    pub fn enforcing(config: &Config) -> bool {
         config.sponsor.mode == SponsorMode::Enforce
             && config.service.mode == crate::config::Mode::Enforce
     }

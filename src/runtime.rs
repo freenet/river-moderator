@@ -1023,14 +1023,19 @@ async fn sponsor_trigger_loop(
                 .collect();
             candidates.retain(|(_, key)| !not_sponsored.contains_key(key));
             let reconcile = crate::sponsor::Sponsor::reconcile_due(&config, &state, &listed, now);
-            let shadow: Vec<(String, String)> = candidates
-                .iter()
-                .filter(|(_, key)| !sponsor.shadow_audited(key))
-                .cloned()
-                .collect();
             let run = reconcile
-                || crate::sponsor::worth_a_sweep(&config, &state, &candidates, now)
-                || crate::sponsor::qualifies_locally(&config, &state, &shadow, now);
+                || if crate::sponsor::Sponsor::enforcing(&config) {
+                    crate::sponsor::worth_a_sweep(&config, &state, &candidates, now)
+                } else {
+                    // Shadow mode: only for a key not yet audited, so each
+                    // would-sponsor record is written once.
+                    let unaudited: Vec<(String, String)> = candidates
+                        .iter()
+                        .filter(|(_, key)| !sponsor.shadow_audited(key))
+                        .cloned()
+                        .collect();
+                    crate::sponsor::qualifies_locally(&config, &state, &unaudited, now)
+                };
             (candidates, run)
         } else {
             tokio::time::sleep(settle).await;
@@ -14110,6 +14115,30 @@ esac
             assert_eq!(calls.len(), 1, "{calls:?}");
             assert!(calls[0].contains("KEYNEWCOMER"));
             assert_eq!(live.sponsor_trigger.handled(), 0, "no request was answered");
+            task.abort();
+        }
+
+        /// Shadow mode: the re-check sweeps once for a qualifying member, so
+        /// the would-sponsor record is audited, and not again for that key.
+        #[tokio::test]
+        async fn the_recheck_audits_a_shadow_candidate_once() {
+            let mut live =
+                Live::scripted(&[("NEWCOMER", true)], &["allow:none", "allow:none"]).await;
+            sponsorable_newcomer(&mut live);
+            shadow(&mut live);
+            let sponsor = test_sponsor(&live);
+            live.send("NEWCOMER", 1, ORDINARY, -2800, -2800).await;
+            live.send("NEWCOMER", 2, ORDINARY, -2700, -2700).await;
+            load_roster(&live).await;
+            let task = spawn_rechecking_trigger_loop(&live, &sponsor, 10, 20);
+            until_sweeps(&sponsor, 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            assert_eq!(sponsor.sweeps_completed(), 1, "audited once");
+            assert!(sponsor.shadow_audited("KEYNEWCOMER"));
+            assert!(
+                sponsor_calls(&live).is_empty(),
+                "shadow mode sponsors no one"
+            );
             task.abort();
         }
 
