@@ -630,6 +630,18 @@ fn renamed(held: NicknameHolding, new_name: &str, now: DateTime<Utc>) -> Nicknam
     }
 }
 
+/// The spell ends, but the member was last SEEN at their real last sighting,
+/// not now: the next spell's lower bound must be something that was observed.
+/// Stamping the confirmation time made a member who quietly took a new name
+/// first look like its later holder.
+fn spell_ended_by_absence(held: NicknameHolding, now: DateTime<Utc>) -> NicknameHolding {
+    let seen = held.last_seen;
+    NicknameHolding {
+        last_seen: seen,
+        ..renamed(held, "", now)
+    }
+}
+
 /// How long a member must be missing from full roster reads before their
 /// spell ends, as well as `ABSENCE_CONFIRM_READS` consecutive misses.
 pub const ABSENCE_CONFIRM_SECONDS: i64 = 1800;
@@ -1774,6 +1786,85 @@ impl ModerationState {
         Ok(due)
     }
 
+    /// The room reported that this member left (`member_removed`). That is
+    /// positive evidence, unlike absence from one read: riverctl reports a
+    /// removal only from merged room states, so a stale read cannot produce
+    /// one. It counts as the full `ABSENCE_CONFIRM_READS` misses, and starts
+    /// the clock if it is not running; the spell still ends only once
+    /// `ABSENCE_CONFIRM_SECONDS` have passed with no sighting
+    /// (`confirm_departures`), so a member who is back within that time keeps
+    /// it. Returns whether a holding was marked.
+    pub fn note_member_departed(
+        &self,
+        room_owner: &str,
+        member_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let write = self.database.begin_write()?;
+        let marked = {
+            let mut table = write.open_table(NICKNAME_HOLDERS)?;
+            let key = member_key(room_owner, member_id);
+            let held: Option<NicknameHolding> = table
+                .get(key.as_str())?
+                .map(|entry| serde_json::from_slice(entry.value()))
+                .transpose()?;
+            match held.filter(|held| !held.comparable.is_empty()) {
+                Some(held) => {
+                    let updated = NicknameHolding {
+                        missing_since: Some(held.missing_since.unwrap_or(now)),
+                        missed_reads: held.missed_reads.max(ABSENCE_CONFIRM_READS),
+                        ..held
+                    };
+                    let encoded = serde_json::to_vec(&updated)?;
+                    table.insert(key.as_str(), encoded.as_slice())?;
+                    true
+                }
+                None => false,
+            }
+        };
+        write.commit()?;
+        Ok(marked)
+    }
+
+    /// End every spell whose absence is confirmed: `ABSENCE_CONFIRM_READS`
+    /// misses (or a reported departure) and `ABSENCE_CONFIRM_SECONDS` since the
+    /// first, with no sighting in between. The same test a full roster read
+    /// applies, run on a clock so that a departure the room reported is
+    /// confirmed without waiting for the next full read. Reads only local
+    /// state. Returns how many spells ended.
+    pub fn confirm_departures(&self, room_owner: &str, now: DateTime<Utc>) -> Result<usize> {
+        let write = self.database.begin_write()?;
+        let ended = {
+            let mut table = write.open_table(NICKNAME_HOLDERS)?;
+            let prefix = format!("{room_owner}:");
+            let confirm = Duration::seconds(ABSENCE_CONFIRM_SECONDS);
+            let mut due = Vec::new();
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let key = key.value();
+                if !key.starts_with(&prefix) {
+                    continue;
+                }
+                let held: NicknameHolding = serde_json::from_slice(value.value())?;
+                let confirmed = !held.comparable.is_empty()
+                    && held.missed_reads >= ABSENCE_CONFIRM_READS
+                    && held
+                        .missing_since
+                        .is_some_and(|since| now - since >= confirm);
+                if confirmed {
+                    due.push((key.to_owned(), held));
+                }
+            }
+            for (key, held) in &due {
+                let encoded = serde_json::to_vec(&spell_ended_by_absence(held.clone(), now))?;
+                table.insert(key.as_str(), encoded.as_slice())?;
+            }
+            due.len()
+        };
+        write.commit()?;
+        Ok(ended)
+    }
+
     pub fn nickname_registry_bootstrapped(&self, room_owner: &str) -> Result<bool> {
         let read = self.database.begin_read()?;
         let table = read.open_table(NICKNAME_META)?;
@@ -1929,16 +2020,7 @@ impl ModerationState {
                     let missed_reads = held.missed_reads.saturating_add(1);
                     let updated =
                         if missed_reads >= ABSENCE_CONFIRM_READS && now - first_missed >= confirm {
-                            // The spell ends, but the member was last SEEN at their
-                            // real last sighting, not now: the next spell's lower
-                            // bound must be something that was observed. Stamping
-                            // the confirmation time made a member who quietly took
-                            // a new name first look like its later holder.
-                            let seen = held.last_seen;
-                            NicknameHolding {
-                                last_seen: seen,
-                                ..renamed(held, "", now)
-                            }
+                            spell_ended_by_absence(held, now)
                         } else {
                             NicknameHolding {
                                 missing_since: Some(first_missed),

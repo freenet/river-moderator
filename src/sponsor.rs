@@ -650,13 +650,29 @@ pub fn worth_a_sweep(
     candidates: &[(String, String)],
     now: DateTime<Utc>,
 ) -> bool {
-    let sponsor = &config.sponsor;
-    let room_owner = &config.room.owner_verifying_key;
     // Not when the sweep would only audit (shadow mode, or a service not in
     // enforce mode): such a sweep records nothing that would stop the next
     // request, so a chatty member would cause sweep after sweep. The periodic
     // sweep still audits them.
-    if !sponsor.enabled || !Sponsor::enforcing(config) || candidates.is_empty() {
+    if !Sponsor::enforcing(config) {
+        return false;
+    }
+    qualifies_locally(config, state, candidates, now)
+}
+
+/// `worth_a_sweep` without its enforce-mode gate: whether one of `candidates`
+/// passes the sweep's local checks right now. The re-check timer uses it in
+/// shadow mode, for members whose would-sponsor record is not yet audited
+/// (`Sponsor::shadow_audited`), so each is audited once.
+pub fn qualifies_locally(
+    config: &Config,
+    state: &ModerationState,
+    candidates: &[(String, String)],
+    now: DateTime<Utc>,
+) -> bool {
+    let sponsor = &config.sponsor;
+    let room_owner = &config.room.owner_verifying_key;
+    if !sponsor.enabled || candidates.is_empty() {
         return false;
     }
     match state.sponsorships_in_last_hour(room_owner, now) {
@@ -730,6 +746,38 @@ impl Sponsor {
     #[cfg(test)]
     pub(crate) async fn hold_sweep_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.sweep_lock.lock().await
+    }
+
+    /// Whether a shadow-mode sweep has already audited this key as one it
+    /// would sponsor. Such a key is audited once per process.
+    pub fn shadow_audited(&self, key: &str) -> bool {
+        self.shadow_seen
+            .lock()
+            .map(|seen| seen.contains(key))
+            .unwrap_or(true)
+    }
+
+    /// Whether a recorded sponsorship is due to be reconciled: an hour old and
+    /// its key still listed as provisional in `roster`. The sweep's
+    /// `reconcile` then reads a fresh roster and alarms if it did not apply.
+    /// Local only: reads the bot's records and the roster it is given.
+    pub fn reconcile_due(
+        config: &Config,
+        state: &ModerationState,
+        roster: &RoomRoster,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let room_owner = &config.room.owner_verifying_key;
+        let Ok(records) = state.sponsored_keys_of_room(room_owner) else {
+            return false;
+        };
+        records.iter().any(|record| {
+            now - record.sponsored_at >= Duration::hours(1)
+                && record
+                    .verifying_key
+                    .as_deref()
+                    .is_some_and(|key| roster.provisional_keys.contains(key))
+        })
     }
 
     /// How many sweeps have finished in this process.

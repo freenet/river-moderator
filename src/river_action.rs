@@ -371,7 +371,7 @@ struct ListedMessage {
     reactors: std::collections::HashMap<String, Vec<String>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct ListedMember {
     member_id: String,
     #[serde(default)]
@@ -486,6 +486,139 @@ impl RoomRoster {
 /// Read it from the room instead. `member list --format json` reports
 /// `deputized_by` and `nickname` per member, so one call yields both.
 pub async fn fetch_roster(config: &RiverConfig, room_owner: &str) -> Result<RoomRoster> {
+    Ok(fetch_roster_snapshot(config, room_owner).await?.roster())
+}
+
+/// The member list as `member list` printed it, kept row by row so room events
+/// can be applied to it (`RosterSnapshot::apply`) and the `RoomRoster` derived
+/// again exactly as a fresh read would derive it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RosterSnapshot {
+    rows: Vec<ListedMember>,
+}
+
+/// What applying one room event changed in a `RosterSnapshot`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RosterApplied {
+    /// A row was added, removed or had its nickname or class changed.
+    pub changed: bool,
+}
+
+impl RosterSnapshot {
+    /// Parse `member list --format json` output.
+    pub fn from_member_list(json: &[u8]) -> Result<Self> {
+        let rows: Vec<ListedMember> =
+            serde_json::from_slice(json).context("invalid River member list response")?;
+        Ok(Self { rows })
+    }
+
+    pub fn roster(&self) -> RoomRoster {
+        roster_from(&self.rows)
+    }
+
+    /// Apply one room event, as `member list` would show it after the change.
+    ///
+    /// Rows are matched by full key, never by the 40-bit label. What an event
+    /// does not carry is kept from the existing row: deputy grants
+    /// (`deputized_by`) are not reported by any stream event, so they change only
+    /// on the next full read. Ban and configuration events change no row: a ban
+    /// that removes someone also produces `member_removed`.
+    pub fn apply(&mut self, change: &crate::river_stream::RoomChange) -> RosterApplied {
+        use crate::river_stream::{JoinMethod, RoomChange};
+        let before = self.rows.clone();
+        match change {
+            RoomChange::MemberAdded {
+                member,
+                member_verifying_key,
+                nickname,
+                how,
+                provisional,
+                invited_by,
+                invited_by_verifying_key,
+                ..
+            } => {
+                let key = member_verifying_key.as_str();
+                // A sponsored member was provisional and is now a full member:
+                // the provisional row goes. Any other join replaces a row of
+                // the same key and class (a replay after a reconnect).
+                let provisional = *provisional && *how != JoinMethod::Sponsored;
+                let existing = self
+                    .rows
+                    .iter()
+                    .find(|row| row.verifying_key.as_deref() == Some(key))
+                    .cloned();
+                self.rows.retain(|row| {
+                    row.verifying_key.as_deref() != Some(key)
+                        || (row.provisional != provisional
+                            && !(*how == JoinMethod::Sponsored && row.provisional))
+                });
+                let kept_nickname = existing.as_ref().map(|row| row.nickname.clone());
+                let kept_deputies = existing
+                    .as_ref()
+                    .filter(|row| row.provisional == provisional)
+                    .map(|row| row.deputized_by.clone())
+                    .unwrap_or_default();
+                self.rows.push(ListedMember {
+                    member_id: member.clone(),
+                    nickname: nickname.clone().or(kept_nickname).unwrap_or_default(),
+                    deputized_by: kept_deputies,
+                    provisional,
+                    verifying_key: Some(member_verifying_key.clone()),
+                    invited_by: if provisional {
+                        None
+                    } else {
+                        invited_by.clone()
+                    },
+                    invited_by_verifying_key: if provisional {
+                        None
+                    } else {
+                        invited_by_verifying_key.clone()
+                    },
+                });
+            }
+            RoomChange::MemberRemoved {
+                member_verifying_key,
+                provisional,
+                ..
+            } => {
+                self.rows.retain(|row| {
+                    row.verifying_key.as_deref() != Some(member_verifying_key.as_str())
+                        || row.provisional != *provisional
+                });
+            }
+            RoomChange::NicknameChanged {
+                member_verifying_key: Some(key),
+                nickname,
+                ..
+            } => {
+                for row in &mut self.rows {
+                    if row.verifying_key.as_deref() == Some(key.as_str()) {
+                        row.nickname = nickname.clone();
+                    }
+                }
+            }
+            // No key: the label alone could name another member. Left to the
+            // next full read.
+            RoomChange::NicknameChanged {
+                member_verifying_key: None,
+                ..
+            }
+            | RoomChange::BanAdded(_)
+            | RoomChange::BanRemoved(_)
+            | RoomChange::ConfigChanged { .. } => {}
+        }
+        RosterApplied {
+            changed: self.rows != before,
+        }
+    }
+}
+
+/// `fetch_roster`, keeping the rows so room events can be applied to them.
+/// Refreshes the short-lived roster cache like `fetch_roster`.
+pub async fn fetch_roster_snapshot(
+    config: &RiverConfig,
+    room_owner: &str,
+) -> Result<RosterSnapshot> {
     validate_executable(config.riverctl_path.as_path())?;
     let mut command = base_command(config);
     // `base_command` already sets `--format json`, and riverctl refuses the
@@ -504,11 +637,9 @@ pub async fn fetch_roster(config: &RiverConfig, room_owner: &str) -> Result<Room
         .await
         .context("River member list timed out")??;
     validate_list_output(&output, "River member list")?;
-    let listed: Vec<ListedMember> =
-        serde_json::from_slice(&output.stdout).context("invalid River member list response")?;
-    let roster = roster_from(&listed);
-    store_roster(roster_key(config, room_owner), &roster);
-    Ok(roster)
+    let snapshot = RosterSnapshot::from_member_list(&output.stdout)?;
+    store_roster(roster_key(config, room_owner), &snapshot.roster());
+    Ok(snapshot)
 }
 
 /// Members the room records as banned, read from `riverctl debug bans`.
@@ -1050,7 +1181,8 @@ static CAPABILITY_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, CapabilityEntry>>,
 > = std::sync::LazyLock::new(Default::default);
 
-async fn riverctl_version(config: &RiverConfig) -> Result<(u64, u64, u64)> {
+/// The version `riverctl --version` reports.
+pub async fn riverctl_version(config: &RiverConfig) -> Result<(u64, u64, u64)> {
     let mut command = Command::new(&config.riverctl_path);
     command
         .env_clear()

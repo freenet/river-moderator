@@ -119,6 +119,12 @@ pub enum AlarmKind {
     /// claim was released and the member is not retried for a cooldown. Only a
     /// human, or a permitted cascade, can remove such a member.
     BanRefusedPrecondition,
+    /// The installed riverctl cannot stream room events (`message stream
+    /// --events`), so the roster cannot be kept. The service stops.
+    RoomEventsUnsupported,
+    /// Reloading the roster after the reader (re)connected failed. Room events
+    /// are applied to the last good roster until a retry succeeds.
+    RosterResyncFailed,
 }
 
 #[derive(Default)]

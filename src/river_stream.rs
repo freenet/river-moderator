@@ -28,6 +28,159 @@ pub enum RoomEvent {
         /// not be attributed to anyone and therefore could not be moderated.
         reactors: std::collections::HashMap<String, Vec<String>>,
     },
+    /// A change to the room's members, bans, nicknames or configuration
+    /// (riverctl 0.2.34 `--events members,bans,nicknames,config`).
+    Change(RoomChange),
+}
+
+/// How a member joined, from `member_added`'s `how`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinMethod {
+    Invited,
+    ProofOfWork,
+    Sponsored,
+    /// A value added by a later riverctl. The member is still added; the
+    /// `provisional` flag says which list they are on.
+    #[serde(other)]
+    Other,
+}
+
+/// Why a member left the member list, from `member_removed`'s `reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalReason {
+    Banned,
+    Pruned,
+    #[serde(other)]
+    Other,
+}
+
+/// The fields of `ban_added` and `ban_removed` that the moderator reads.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct BanChange {
+    pub room: String,
+    pub ban_id: String,
+    pub banned_member: String,
+    #[serde(default)]
+    pub banned_member_verifying_key: Option<String>,
+    #[serde(default)]
+    pub banned_by: Option<String>,
+    #[serde(default)]
+    pub banned_by_verifying_key: Option<String>,
+    #[serde(default)]
+    pub provisional: bool,
+    #[serde(default)]
+    pub effective: bool,
+}
+
+/// A room-state change reported by the stream. These are diffs between room
+/// states riverctl read, so the room as it was when the stream started is not
+/// reported: the roster is reloaded with `member list` on every (re)connect,
+/// and these are applied on top of it. Unknown fields are ignored, because
+/// riverctl adds fields to these events in ordinary releases.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RoomChange {
+    MemberAdded {
+        room: String,
+        member: String,
+        member_verifying_key: String,
+        #[serde(default)]
+        nickname: Option<String>,
+        how: JoinMethod,
+        #[serde(default)]
+        provisional: bool,
+        #[serde(default)]
+        invited_by: Option<String>,
+        #[serde(default)]
+        invited_by_verifying_key: Option<String>,
+    },
+    MemberRemoved {
+        room: String,
+        member: String,
+        member_verifying_key: String,
+        #[serde(default)]
+        provisional: bool,
+        reason: RemovalReason,
+    },
+    BanAdded(BanChange),
+    BanRemoved(BanChange),
+    NicknameChanged {
+        room: String,
+        member: String,
+        #[serde(default)]
+        member_verifying_key: Option<String>,
+        #[serde(default)]
+        previous_nickname: Option<String>,
+        nickname: String,
+    },
+    ConfigChanged {
+        room: String,
+        #[serde(default)]
+        changed: Vec<String>,
+    },
+}
+
+impl RoomChange {
+    /// The event's `type`, for logs.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MemberAdded { .. } => "member_added",
+            Self::MemberRemoved { .. } => "member_removed",
+            Self::BanAdded(_) => "ban_added",
+            Self::BanRemoved(_) => "ban_removed",
+            Self::NicknameChanged { .. } => "nickname_changed",
+            Self::ConfigChanged { .. } => "config_changed",
+        }
+    }
+
+    /// The room owner key the event is about.
+    pub fn room(&self) -> &str {
+        match self {
+            Self::MemberAdded { room, .. }
+            | Self::MemberRemoved { room, .. }
+            | Self::NicknameChanged { room, .. }
+            | Self::ConfigChanged { room, .. } => room,
+            Self::BanAdded(ban) | Self::BanRemoved(ban) => &ban.room,
+        }
+    }
+}
+
+/// The event kinds the reader asks riverctl for. Listed explicitly, never
+/// `all`: `all` gains every kind a later riverctl adds, and `parse_event`
+/// rejects a type it does not know, so an automatic riverctl upgrade would turn
+/// new kinds into skipped-event alarms.
+pub const STREAM_EVENT_KINDS: &str = "messages,reactions,deletes,members,bans,nicknames,config";
+
+/// The first riverctl whose `message stream` takes `--events` (river#1179).
+pub const MIN_EVENTS_RIVERCTL: (u64, u64, u64) = (0, 2, 34);
+
+/// Refuse to run the reader on a riverctl that does not take `--events`.
+///
+/// Fails rather than falling back to the old ten-minute roster poll. A fallback
+/// would keep a second, otherwise dead roster path alive that runs exactly when
+/// nobody is looking, and an older riverctl rejects the flag outright, so the
+/// reader would exit on every connect. Failing at startup puts the problem in
+/// front of whoever installed the binary, at the moment they installed it.
+pub async fn ensure_stream_events_supported(config: &RiverConfig) -> Result<()> {
+    let version = crate::river_action::riverctl_version(config)
+        .await
+        .context("cannot read the riverctl version to check for `message stream --events`")?;
+    anyhow::ensure!(
+        version >= MIN_EVENTS_RIVERCTL,
+        "riverctl {}.{}.{} at {} is too old: room events (`message stream --events`) need \
+         riverctl {}.{}.{} or later. Install it before this moderator; there is no \
+         polling fallback.",
+        version.0,
+        version.1,
+        version.2,
+        config.riverctl_path.display(),
+        MIN_EVENTS_RIVERCTL.0,
+        MIN_EVENTS_RIVERCTL.1,
+        MIN_EVENTS_RIVERCTL.2,
+    );
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +194,18 @@ enum WireEvent {
     Delete(WireDelete),
     #[serde(rename = "reaction")]
     Reaction(WireReaction),
+    #[serde(rename = "member_added")]
+    MemberAdded,
+    #[serde(rename = "member_removed")]
+    MemberRemoved,
+    #[serde(rename = "ban_added")]
+    BanAdded,
+    #[serde(rename = "ban_removed")]
+    BanRemoved,
+    #[serde(rename = "nickname_changed")]
+    NicknameChanged,
+    #[serde(rename = "config_changed")]
+    ConfigChanged,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,6 +263,17 @@ struct WireReply {
 pub fn parse_event(line: &[u8], observed_at: DateTime<Utc>) -> Result<RoomEvent> {
     let event: WireEvent = serde_json::from_slice(line).context("invalid River JSON event")?;
     match event {
+        // Room changes are re-read with their `type` tag in place. The wire
+        // enum lists their types only so that an unknown type is still
+        // rejected here.
+        WireEvent::MemberAdded
+        | WireEvent::MemberRemoved
+        | WireEvent::BanAdded
+        | WireEvent::BanRemoved
+        | WireEvent::NicknameChanged
+        | WireEvent::ConfigChanged => Ok(RoomEvent::Change(
+            serde_json::from_slice(line).context("invalid River room-change event")?,
+        )),
         WireEvent::Message(message) => Ok(RoomEvent::Message(convert_message(
             message,
             observed_at,
@@ -213,6 +389,8 @@ pub fn spawn_reader(config: &RiverConfig, room_owner: &str, backfill: u32) -> Re
         .arg("--subscribe")
         .arg("--initial-messages")
         .arg(backfill.to_string())
+        .arg("--events")
+        .arg(STREAM_EVENT_KINDS)
         .arg("--format")
         .arg("json")
         .kill_on_drop(true)
