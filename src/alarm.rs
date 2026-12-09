@@ -148,6 +148,9 @@ struct Inner {
     model_failing: bool,
     /// The current outage's alarm has reached the hook.
     outage_hooked: bool,
+    /// Bumped by every working call, so a failure that raced a success cannot
+    /// mark the NEXT outage as already hooked.
+    outage_epoch: u64,
     /// When each `(kind, key)` passed to `raise_keyed` was last written.
     keyed: BTreeMap<(AlarmKind, String), Instant>,
     /// The hook threads started, so a test can wait for them instead of
@@ -199,11 +202,11 @@ impl Alarms {
     /// working call ends the outage (`model_call_succeeded`).
     pub fn model_call_failed(&self, detail: &str) {
         let kind = AlarmKind::ModelCallFailing;
-        let (failing, hooked) = self
+        let (failing, hooked, epoch) = self
             .inner
             .lock()
-            .map(|inner| (inner.model_failing, inner.outage_hooked))
-            .unwrap_or((false, false));
+            .map(|inner| (inner.model_failing, inner.outage_hooked, inner.outage_epoch))
+            .unwrap_or((false, false, 0));
         if failing && hooked {
             self.bump(kind);
             return;
@@ -211,7 +214,10 @@ impl Alarms {
         let (written, _, handled) = self.emit_full(kind, detail, !failing, false, false);
         if written && handled {
             if let Ok(mut inner) = self.inner.lock() {
-                inner.outage_hooked = true;
+                // Only if no call worked meanwhile: that ended this outage.
+                if inner.outage_epoch == epoch {
+                    inner.outage_hooked = true;
+                }
             }
         }
     }
@@ -295,6 +301,7 @@ impl Alarms {
             .lock()
             .map(|mut inner| {
                 inner.outage_hooked = false;
+                inner.outage_epoch = inner.outage_epoch.wrapping_add(1);
                 std::mem::take(&mut inner.model_failing)
             })
             .unwrap_or(false);
