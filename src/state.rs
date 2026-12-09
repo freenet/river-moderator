@@ -54,6 +54,11 @@ const SPONSOR_ACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("spon
 const JUDGMENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("member_judgments_v1");
 /// How many banned invitees an inviter had when the operator was last alarmed.
 const INVITER_ALERTS: TableDefinition<&str, u64> = TableDefinition::new("inviter_alerts_v1");
+/// Standing alarm conditions currently present, `{room}:{scope}:{detail}` to the
+/// epoch second each was first seen. A condition that is re-checked on every
+/// roster pass is alarmed when it first appears, not on every pass, and this
+/// survives a restart.
+const STANDING_ALARMS: TableDefinition<&str, u64> = TableDefinition::new("standing_alarms_v1");
 /// The full key that signed a message, kept whenever River reports it (the
 /// mention-spans table only holds it for messages with spans).
 const AUTHOR_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("message_author_keys_v1");
@@ -965,6 +970,7 @@ impl ModerationState {
         write.open_table(SPONSOR_ACTIONS)?;
         write.open_table(JUDGMENTS)?;
         write.open_table(INVITER_ALERTS)?;
+        write.open_table(STANDING_ALARMS)?;
         write.open_table(AUTHOR_KEYS)?;
         write.commit()?;
         Ok(Self { database })
@@ -2959,6 +2965,64 @@ impl ModerationState {
         let write = self.database.begin_write()?;
         let mut table = write.open_table(INVITER_ALERTS)?;
         table.insert(member_key(room_owner, inviter).as_str(), count)?;
+        drop(table);
+        write.commit()?;
+        Ok(())
+    }
+
+    /// The standing alarm conditions recorded for `scope` (see `STANDING_ALARMS`).
+    pub fn standing_alarms(
+        &self,
+        room_owner: &str,
+        scope: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let prefix = format!("{room_owner}:{scope}:");
+        let read = self.database.begin_read()?;
+        let table = read.open_table(STANDING_ALARMS)?;
+        let mut recorded = std::collections::BTreeSet::new();
+        for entry in table.range(prefix.as_str()..)? {
+            let (key, _) = entry?;
+            let Some(detail) = key.value().strip_prefix(prefix.as_str()) else {
+                break;
+            };
+            recorded.insert(detail.to_owned());
+        }
+        Ok(recorded)
+    }
+
+    /// Make the conditions recorded for `scope` exactly `current`: new ones are
+    /// stamped `now`, ones no longer present are removed, and ones still present
+    /// keep the time they were first seen.
+    pub fn set_standing_alarms(
+        &self,
+        room_owner: &str,
+        scope: &str,
+        current: &std::collections::BTreeSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let prefix = format!("{room_owner}:{scope}:");
+        let write = self.database.begin_write()?;
+        let mut table = write.open_table(STANDING_ALARMS)?;
+        let mut stale = Vec::new();
+        for entry in table.range(prefix.as_str()..)? {
+            let (key, _) = entry?;
+            let Some(detail) = key.value().strip_prefix(prefix.as_str()) else {
+                break;
+            };
+            if !current.contains(detail) {
+                stale.push(key.value().to_owned());
+            }
+        }
+        for key in stale {
+            table.remove(key.as_str())?;
+        }
+        let first_seen = now.timestamp().max(1) as u64;
+        for detail in current {
+            let key = format!("{prefix}{detail}");
+            if table.get(key.as_str())?.is_none() {
+                table.insert(key.as_str(), first_seen)?;
+            }
+        }
         drop(table);
         write.commit()?;
         Ok(())
