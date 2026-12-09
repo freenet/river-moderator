@@ -67,7 +67,9 @@ sponsorship until it is judged; a fallback "allow" never counts as clean.
 `model_call_failing` (first non-budget failure, before any ban),
 `model_call_recovered`, `newcomer_budget_exhausted`, `fallback_ban_cap_reached`,
 `newcomer_fallback_ban`, `decision_audit_write_failed`. See
-`[policy] alarm_hook` for running a command on alarms.
+`[policy] alarm_hook` for running a command on alarms. `model_call_failing` is
+written once per outage (until a call works again); the budget and rate-limit
+kinds once a day per refusal kind, counted on every repeat.
 
 ## Known gap, not changed here
 

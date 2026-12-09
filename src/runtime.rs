@@ -3433,7 +3433,10 @@ fn alarm_once(
         tracing::warn!(%condition, "{detail}");
         return;
     }
-    crate::alarm::record(kind, detail);
+    // Each condition is its own notice: `record` would let a second distinct
+    // condition of the same kind within the hook interval be marked told
+    // without ever reaching the hook.
+    crate::alarm::raise_each(kind, detail);
     if let Err(error) = state.set_inviter_alerted_count(room_owner, condition, now) {
         tracing::error!(error = %format!("{error:#}"), "could not record that an alarm was raised");
     }
@@ -3806,7 +3809,7 @@ async fn send_ban_inner(
             let (claim, retry_target, retry_pending) =
                 claim_ban_for_member(config, state, &retry).await?;
             if claim != BanClaim::Claimed {
-                crate::alarm::raise(
+                crate::alarm::raise_each(
                     crate::alarm::AlarmKind::BanNotRetained,
                     &format!(
                         "member {}: the room did not keep the ban and the retry could not be claimed ({claim:?})",
@@ -3849,7 +3852,7 @@ async fn send_ban_inner(
                 release_if_not_applied(state, &retry_pending, second_error);
                 if second_error.downcast_ref::<BanNotRetained>().is_some() {
                     let _ = state.release_claim_marker(&retry_pending);
-                    crate::alarm::raise(
+                    crate::alarm::raise_each(
                         crate::alarm::AlarmKind::BanNotRetained,
                         &format!(
                             "member {}: the room did not keep the ban on the retry either: {second_error:#}",
@@ -3903,8 +3906,11 @@ async fn future_dated_provisional(
     use crate::alarm::{record, AlarmKind};
     let far = skew_seconds > config.policy.provisional_future_ban_seconds;
     if !far {
-        record(
+        // A wrong clock repeats on every message: once a day per member.
+        crate::alarm::raise_keyed(
             AlarmKind::FutureDatedNewcomer,
+            &message.author_id,
+            std::time::Duration::from_secs(86_400),
             &format!(
                 "provisional member {} sent a message dated {skew_seconds}s ahead; not banned (possible wrong clock), the wrong-clock notice handling applies",
                 message.author_id
@@ -6118,7 +6124,7 @@ async fn handle_due(
                 .downcast_ref::<crate::river_action::BanNotRetained>()
                 .is_some()
             {
-                crate::alarm::raise(
+                crate::alarm::raise_each(
                     crate::alarm::AlarmKind::BanNotRetained,
                     &format!(
                         "member {}: the room did not keep a timestamp-enforcement ban",
@@ -8670,8 +8676,11 @@ fn tier_screening_within_budget(budgets: &BudgetLedger, config: &Config) -> Resu
         config.limits.monthly_budget_microusd,
     );
     if !ok {
-        crate::alarm::raise(
+        // Every message repeats this while the budget lasts: once a day.
+        crate::alarm::raise_keyed(
             crate::alarm::AlarmKind::ModelBudgetExhausted,
+            "tier-screening-share",
+            std::time::Duration::from_secs(86_400),
             "model spend is past the tier-screening share of the budget; ordinary messages are no longer screened",
         );
     }
@@ -8922,10 +8931,10 @@ async fn on_model_failure(
         ),
         _ => {
             let detail: String = format!("{error:#}").chars().take(80).collect();
-            crate::alarm::raise(
-                crate::alarm::AlarmKind::ModelCallFailing,
-                &format!("a model call failed ({detail}); newcomers are covered only by the zero-cost fallback rules"),
-            );
+            // Written once per outage, not once per failed call.
+            crate::alarm::model_call_failed(&format!(
+                "a model call failed ({detail}); newcomers are covered only by the zero-cost fallback rules"
+            ));
             (Cause::ModelFailure, format!("model call failed: {detail}"))
         }
     };
@@ -9250,11 +9259,17 @@ fn alarm_for_denied_reservation(
     denied: &crate::budget::BudgetDenied,
     author_id: &str,
 ) {
-    use crate::alarm::{raise, AlarmKind};
+    use crate::alarm::{raise_keyed, AlarmKind};
     use crate::budget::BudgetDenied::*;
+    // Every refused call repeats these while the cap lasts: each refusal kind
+    // is written once a day, and a different one is its own alarm.
+    let day = std::time::Duration::from_secs(86_400);
+    let key = format!("{denied:?}");
     if lane == BudgetLane::Newcomer && denied.is_lane_exhaustion() {
-        raise(
+        raise_keyed(
             AlarmKind::NewcomerBudgetExhausted,
+            &key,
+            day,
             &format!(
                 "newcomer model budget spent ({denied}); provisional authors are no longer screened by the model, only the zero-cost fallback rule applies; last author {author_id}"
             ),
@@ -9263,14 +9278,18 @@ fn alarm_for_denied_reservation(
     }
     match denied {
         DailySpend | MonthlySpend => {
-            raise(
+            raise_keyed(
                 AlarmKind::ModelBudgetExhausted,
+                &key,
+                day,
                 &format!("model spend cap reached ({denied}); messages go unmoderated"),
             );
         }
         RequestsMinute | RequestsHour | RequestsDay | RequestsAuthorHour => {
-            raise(
+            raise_keyed(
                 AlarmKind::ModelRateLimited,
+                &key,
+                day,
                 &format!("model request limit reached ({denied}); last author {author_id}"),
             );
         }
@@ -12353,6 +12372,36 @@ mod tests {
         let before = count();
         check_configured_identities(&config, &state, &roster);
         assert!(count() > before, "a non-pinned key under a pinned label");
+    }
+
+    /// Two distinct conditions of one kind inside the hook interval each reach
+    /// the hook: neither is marked told without its notice.
+    #[cfg(unix)]
+    #[test]
+    fn alarm_once_hooks_each_distinct_condition() {
+        use std::os::unix::fs::PermissionsExt;
+        let alarms = crate::alarm::scoped();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("hook.txt");
+        let hook = dir.path().join("hook.sh");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\necho \"$2\" >> {}\n", out.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        alarms.configure(std::time::Duration::from_secs(3600), None);
+        alarms.set_hook(Some(hook));
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        let kind = crate::alarm::AlarmKind::CascadeBanRefused;
+        alarm_once(&state, "room", "cascade:A", kind, "member A", None);
+        alarm_once(&state, "room", "cascade:B", kind, "member B", None);
+        alarm_once(&state, "room", "cascade:A", kind, "member A again", None);
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, vec!["member A", "member B"], "{text}");
     }
 
     /// A mismatch is a standing condition re-checked on every roster pass: the

@@ -146,6 +146,8 @@ struct Inner {
     last_hooked: BTreeMap<AlarmKind, Instant>,
     /// `ModelCallFailing` was raised and no call has worked since.
     model_failing: bool,
+    /// When each `(kind, key)` passed to `raise_keyed` was last written.
+    keyed: BTreeMap<(AlarmKind, String), Instant>,
     /// The hook threads started, so a test can wait for them instead of
     /// sleeping on a clock.
     #[cfg(test)]
@@ -182,6 +184,74 @@ impl Alarms {
     pub fn set_hook(&self, hook: Option<PathBuf>) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.hook = hook;
+        }
+    }
+
+    /// A model call failed. Only the first failure of an outage is written; the
+    /// rest are counted. The next working call ends the outage
+    /// (`model_call_succeeded`), so a later outage is written again.
+    pub fn model_call_failed(&self, detail: &str) {
+        let failing = self
+            .inner
+            .lock()
+            .map(|inner| inner.model_failing)
+            .unwrap_or(false);
+        if failing {
+            self.bump(AlarmKind::ModelCallFailing);
+        } else {
+            self.record(AlarmKind::ModelCallFailing, detail);
+        }
+    }
+
+    /// For a condition that a message or call can repeat many times while it
+    /// lasts (a spent budget, one member's wrong clock): written, and handed to
+    /// the hook, once per `key` per `window`; every repeat is still counted.
+    /// Held in memory, so a restart writes it once more. A different key is
+    /// its own alarm, so one condition cannot rate-limit another away.
+    /// `window` is at most a day: older entries are pruned.
+    pub fn raise_keyed(&self, kind: AlarmKind, key: &str, window: Duration, detail: &str) {
+        let due = self
+            .inner
+            .lock()
+            .map(|mut inner| {
+                let now = Instant::now();
+                inner
+                    .keyed
+                    .retain(|_, last| now.duration_since(*last) < Duration::from_secs(86_400));
+                let entry = (kind, key.to_owned());
+                let due = inner
+                    .keyed
+                    .get(&entry)
+                    .is_none_or(|last| now.duration_since(*last) >= window);
+                if due {
+                    inner.keyed.insert(entry, now);
+                }
+                due
+            })
+            .unwrap_or(true);
+        if due {
+            self.emit_with(kind, detail, true, true, false);
+        } else {
+            self.bump(kind);
+        }
+    }
+
+    /// Count an occurrence without writing it.
+    fn bump(&self, kind: AlarmKind) {
+        let (sink, counts) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            *inner.counts.entry(kind).or_insert(0) += 1;
+            (inner.sink.clone(), inner.counts.clone())
+        };
+        if let Some(path) = &sink {
+            let counters = path.with_extension("counters.json");
+            if let Err(error) =
+                std::fs::write(&counters, serde_json::to_vec(&counts).unwrap_or_default())
+            {
+                tracing::error!(error = %error, "could not write the alarm counters");
+            }
         }
     }
 
@@ -506,6 +576,16 @@ pub fn raise(kind: AlarmKind, detail: &str) -> bool {
     with_alarms(|alarms| alarms.raise(kind, detail))
 }
 
+/// See [`Alarms::raise_keyed`].
+pub fn raise_keyed(kind: AlarmKind, key: &str, window: Duration, detail: &str) {
+    with_alarms(|alarms| alarms.raise_keyed(kind, key, window, detail));
+}
+
+/// See [`Alarms::model_call_failed`].
+pub fn model_call_failed(detail: &str) {
+    with_alarms(|alarms| alarms.model_call_failed(detail));
+}
+
 /// An event that must be in the audit record every time (never rate limited).
 pub fn record(kind: AlarmKind, detail: &str) {
     with_alarms(|alarms| alarms.record(kind, detail));
@@ -653,6 +733,81 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// A condition every message repeats (a spent budget, one member's wrong
+    /// clock) reaches the hook once per key per window, however often it is
+    /// raised and however short the per-kind interval; another key is its own
+    /// notice; every repeat is counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_keyed_alarm_is_hooked_once_per_key_not_per_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let alarms = Alarms::new();
+        alarms.configure(Duration::ZERO, None);
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$1|$2\" >> {}", out.display()),
+        )));
+        let day = Duration::from_secs(86_400);
+        for _ in 0..5 {
+            alarms.raise_keyed(AlarmKind::ModelBudgetExhausted, "DailySpend", day, "spent");
+        }
+        alarms.raise_keyed(
+            AlarmKind::ModelBudgetExhausted,
+            "MonthlySpend",
+            day,
+            "month",
+        );
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("model_budget_exhausted|spent"));
+        assert!(text.contains("model_budget_exhausted|month"));
+        assert_eq!(alarms.count(AlarmKind::ModelBudgetExhausted), 6);
+        // A zero window means every raise is due.
+        alarms.raise_keyed(AlarmKind::FutureDatedNewcomer, "M", Duration::ZERO, "a");
+        alarms.raise_keyed(AlarmKind::FutureDatedNewcomer, "M", Duration::ZERO, "b");
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.lines().count(), 4, "{text}");
+    }
+
+    /// An outage of model calls is told once, not once per failed call; the
+    /// next outage after a working call is told again.
+    #[cfg(unix)]
+    #[test]
+    fn a_model_outage_is_told_once_per_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let alarms = Alarms::new();
+        alarms.configure(Duration::ZERO, None);
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$1\" >> {}", out.display()),
+        )));
+        for _ in 0..4 {
+            alarms.model_call_failed("down");
+        }
+        alarms.model_call_succeeded();
+        alarms.model_call_failed("down again");
+        alarms.model_call_failed("down again");
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        // Hooks run on their own threads, so compare without order.
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            vec![
+                "model_call_failing",
+                "model_call_failing",
+                "model_call_recovered"
+            ],
+            "{text}"
+        );
+        assert_eq!(alarms.count(AlarmKind::ModelCallFailing), 6);
     }
 
     /// The hook receives the kind and detail as arguments and environment, and
