@@ -116,19 +116,24 @@ pub async fn run_moderator(config: Config) -> Result<()> {
     )
     .await
     {
-        Ok(snapshot) => snapshot,
+        Ok(snapshot) => Some(snapshot),
         Err(error) => {
             tracing::warn!(
                 error = %format!("{error:#}"),
                 "could not read deputy standing at startup; continuing with none \
                  until the reader's resync succeeds"
             );
-            crate::river_action::RosterSnapshot::default()
+            None
         }
     };
+    // An unread roster says nothing about the config; the resync checks it.
+    if let Some(snapshot) = &snapshot {
+        check_configured_identities(&config, &state, &snapshot.roster());
+    }
+    let startup_read = snapshot.is_some();
+    let snapshot = snapshot.unwrap_or_default();
     let roster = snapshot.roster();
     warn_unpinned_identities(&config);
-    check_configured_identities(&config, &state, &roster);
     tracing::info!(
         deputy_count = roster.deputies.len(),
         member_count = roster.nicknames.len(),
@@ -177,6 +182,7 @@ pub async fn run_moderator(config: Config) -> Result<()> {
             // TEMPORARY STOPGAP: see `DEPUTY_REREAD_STOPGAP`.
             deputy_reread: (!crate::river_stream::streams_deputies())
                 .then_some(DEPUTY_REREAD_STOPGAP),
+            roster_read: std::sync::atomic::AtomicBool::new(startup_read),
         };
         let feedback = roster_inputs.downgrade();
         tokio::spawn(async move { roster_task.run(roster_receiver, feedback, snapshot).await })
@@ -1500,6 +1506,10 @@ struct RosterEvents {
     /// The deputy re-read stopgap's interval, or `None` when the stream
     /// reports deputy grants (see `DEPUTY_REREAD_STOPGAP`).
     deputy_reread: Option<std::time::Duration>,
+    /// The roster holds a full read of the room (at startup or a resync since).
+    /// Until then it is the empty fallback plus events, which says nothing
+    /// about whether a configured identity is in the room.
+    roster_read: std::sync::atomic::AtomicBool,
 }
 
 /// A timer the roster task is waiting on.
@@ -1754,6 +1764,8 @@ impl RosterEvents {
                             let earlier = std::mem::take(&mut outcome.work.departed);
                             *snapshot = fresh;
                             *epoch += 1;
+                            self.roster_read
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
                             // Whatever came before is in the read. A member
                             // it no longer lists is counted absent by the
                             // name registry's own full-read rule
@@ -1920,7 +1932,9 @@ impl RosterEvents {
             // The short-lived roster cache the ban path reuses may predate
             // this roster: drop it, so the next decision reads the room.
             crate::river_action::forget_cached_roster(&config.river, room_owner);
-            check_configured_identities(config, &self.state, &fresh);
+            if self.roster_read.load(std::sync::atomic::Ordering::Relaxed) {
+                check_configured_identities(config, &self.state, &fresh);
+            }
             let mut guard = self.roster.write().await;
             if guard.deputies != fresh.deputies {
                 tracing::info!(
@@ -6117,6 +6131,12 @@ async fn handle_due(
     let _ = state.clear_timestamp_enforcement(&pending.room_owner, &pending.target_message_id);
 }
 
+/// Set while the standing alarm record cannot be written, so that every pass
+/// would see every condition as new: alarms then go through the rate-limited
+/// path instead, as before the record existed.
+static STANDING_WRITE_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Check the configured protected and service identities against the room
 /// listing and raise an alarm for each that is unlisted, listed under more than
 /// one key, or pinned by a key the room does not list. Such an identity stays
@@ -6126,12 +6146,15 @@ async fn handle_due(
 /// This runs on every roster resync, and a mismatch is a standing condition of
 /// the config, so each one is alarmed when it first appears and not again while
 /// it lasts, across restarts. One that clears and later returns is alarmed
-/// again. A roster that lists nobody was not read (startup before the node
-/// answers), so it proves nothing about the config and is not checked.
+/// again. A condition counts as told only once the alarm hook succeeded, so a
+/// broken notification path is retried on the next pass rather than losing the
+/// notice. The record is keyed by the detail text: rewording it re-raises each
+/// standing condition once, and the old keys are pruned.
+///
+/// Call it only with a roster that was actually read: a successful read that
+/// lists nobody alarms every configured id, which is the point.
 fn check_configured_identities(config: &Config, state: &ModerationState, roster: &RoomRoster) {
-    if roster.nicknames.is_empty() {
-        return;
-    }
+    use std::sync::atomic::Ordering;
     let current = configured_identity_mismatches(config, roster);
     let kind = crate::alarm::AlarmKind::ConfiguredIdentityMismatch;
     let room_owner = &config.room.owner_verifying_key;
@@ -6151,23 +6174,34 @@ fn check_configured_identities(config: &Config, state: &ModerationState, roster:
             return;
         }
     };
+    let write_failing = STANDING_WRITE_FAILED.load(Ordering::Relaxed);
+    let mut told: std::collections::BTreeSet<String> =
+        current.intersection(&recorded).cloned().collect();
     // Alarm before recording: a crash in between repeats an alarm on the next
     // pass instead of losing it.
     for detail in current.difference(&recorded) {
-        // Every new condition reaches the hook: two ids going stale in one pass
-        // must not rate-limit each other away.
-        crate::alarm::raise_each(kind, detail);
+        if write_failing {
+            crate::alarm::raise(kind, detail);
+            told.insert(detail.clone());
+        } else if crate::alarm::notify_condition(kind, detail) {
+            // Each new condition gets its own hook run: two ids going stale in
+            // one pass must not rate-limit each other away.
+            told.insert(detail.clone());
+        }
     }
     for detail in recorded.difference(&current) {
         tracing::info!(detail = %detail, "configured identity mismatch cleared");
     }
-    if current != recorded {
-        if let Err(error) = state.set_standing_alarms(room_owner, SCOPE, &current, Utc::now()) {
-            // The next pass alarms these again; logged so the repeat is explained.
-            tracing::error!(
-                error = %format!("{error:#}"),
-                "could not record the standing alarm conditions"
-            );
+    if told != recorded {
+        match state.set_standing_alarms(room_owner, SCOPE, &told, Utc::now()) {
+            Ok(()) => STANDING_WRITE_FAILED.store(false, Ordering::Relaxed),
+            Err(error) => {
+                STANDING_WRITE_FAILED.store(true, Ordering::Relaxed);
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "could not record the standing alarm conditions; alarming them rate limited until it can"
+                );
+            }
         }
     }
 }
@@ -6344,6 +6378,13 @@ fn record_roster_nicknames(
                 None,
             );
         } else if members.snapshot_roster(room_owner, pairs)? {
+            // Resolved: should the registry ever be rebuilt and land here
+            // again, that is told afresh.
+            if let Err(error) =
+                state.set_inviter_alerted_count(room_owner, "roster-snapshot-empty", 0)
+            {
+                tracing::error!(error = %format!("{error:#}"), "could not clear the snapshot alarm record");
+            }
             for label in members.bootstrapped_labels_without_pair(room_owner)? {
                 tracing::error!(
                     member_id = %label,
@@ -10182,6 +10223,10 @@ mod tests {
             "ifmessage.author_verifying_key.is_none(){alarm_once(&state,&config.room.owner_verifying_key,\
              \"author-key-missing\",crate::alarm::AlarmKind::AuthorKeyMissing,"
         ));
+        assert!(
+            squashed.contains("(riverctlolderthan0.2.14?)\",Some(Duration::hours(24)),);}"),
+            "told at most once a day"
+        );
     }
 
     /// The reader stamps each event on receipt with its connection's
@@ -10435,6 +10480,7 @@ mod tests {
     /// not before bootstrap, never empty, and an ambiguous label adopts nothing.
     #[test]
     fn the_roster_snapshot_comes_from_listed_keys_only() {
+        let _alarms = crate::alarm::scoped();
         let dir = tempfile::tempdir().unwrap();
         let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
         let members = MemberRegistry::open(&dir.path().join("members.redb")).unwrap();
@@ -10475,9 +10521,23 @@ mod tests {
             crate::alarm::count(crate::alarm::AlarmKind::RosterSnapshotEmpty),
             before + 1
         );
+        // Every later full read finds the same: it is not told again.
+        record_roster_nicknames(&state, &members, "room", &keyless).unwrap();
+        assert_eq!(
+            crate::alarm::count(crate::alarm::AlarmKind::RosterSnapshotEmpty),
+            before + 1,
+            "a standing condition is told once"
+        );
         // The first roster with keys takes the snapshot.
         record_roster_nicknames(&state, &members, "room", &roster).unwrap();
         assert!(members.is_snapshotted("room").unwrap());
+        assert_eq!(
+            state
+                .inviter_alerted_count("room", "roster-snapshot-empty")
+                .unwrap(),
+            0,
+            "resolved, so a rebuilt registry is told again"
+        );
         let adopted = |label: &str, key: &str| {
             members
                 .observe("room", label, Some(key), Utc::now())
@@ -12241,6 +12301,7 @@ mod tests {
     /// matching one is not.
     #[test]
     fn a_configured_identity_that_does_not_match_the_room_raises_an_alarm() {
+        let _alarms = crate::alarm::scoped();
         let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         config.room.protected_member_ids = vec!["PROTECT1".into()];
         config.room.service_member_ids = vec!["SERVICE1".into()];
@@ -12281,8 +12342,8 @@ mod tests {
     /// A mismatch is a standing condition re-checked on every roster pass: the
     /// operator hears about it once when it starts, not on every pass, and not
     /// again after a restart. One that clears and comes back is told again, a
-    /// new one alongside a known one is told, and a roster that was not read
-    /// says nothing either way.
+    /// new one alongside a known one is told, a failed hook is retried, and a
+    /// read that lists nobody tells every id.
     #[cfg(unix)]
     #[test]
     fn a_standing_identity_mismatch_reaches_the_hook_once_not_every_pass() {
@@ -12291,15 +12352,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("hook.txt");
         let hook = dir.path().join("hook.sh");
-        std::fs::write(
-            &hook,
-            format!("#!/bin/sh\necho \"$1|$2\" >> {}\n", out.display()),
-        )
-        .unwrap();
+        let working = format!("#!/bin/sh\necho \"$1|$2\" >> {}\n", out.display());
+        std::fs::write(&hook, &working).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         // No rate limit at all, as if every pass were far apart.
         alarms.configure(std::time::Duration::ZERO, None);
-        alarms.set_hook(Some(hook));
+        alarms.set_hook(Some(hook.clone()));
         let hooked = || {
             alarms.join_hooks();
             std::fs::read_to_string(&out).unwrap_or_default()
@@ -12336,24 +12394,26 @@ mod tests {
         }
         assert_eq!(hooked().lines().count(), 1, "nothing new after a restart");
 
-        // A roster that lists nobody was not read: no notice, and the known
-        // condition is not forgotten.
-        check_configured_identities(&config, &state, &RoomRoster::default());
+        // A second stale id while the first persists is its own notice. The
+        // hook fails at first: the notice is retried on the next pass, not
+        // lost, and the first condition is not told again meanwhile.
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        roster.nicknames.retain(|(label, _)| label != "HERE0001");
+        roster.nicknames.push(("OTHER001".into(), "Sam".into()));
+        check_configured_identities(&config, &state, &roster);
         check_configured_identities(&config, &state, &roster);
         assert_eq!(
             hooked().lines().count(),
             1,
-            "an unread roster is not evidence"
+            "the failing hook wrote nothing"
         );
-
-        // A second stale id while the first persists is its own notice.
-        roster.nicknames.retain(|(label, _)| label != "HERE0001");
-        roster.nicknames.push(("OTHER001".into(), "Sam".into()));
+        std::fs::write(&hook, &working).unwrap();
         check_configured_identities(&config, &state, &roster);
         check_configured_identities(&config, &state, &roster);
         let text = hooked();
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("configured member id HERE0001"));
+        assert_eq!(text.matches("GONE0001").count(), 1, "{text}");
 
         // Both clear, then one comes back: told again.
         roster.nicknames.push(("GONE0001".into(), "Lee".into()));
@@ -12368,12 +12428,24 @@ mod tests {
             3,
             "a condition that returns is told again"
         );
+
+        // A read that succeeds and lists nobody is evidence: every configured
+        // id not already told is told.
+        check_configured_identities(&config, &state, &RoomRoster::default());
+        let text = hooked();
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert_eq!(
+            text.matches("configured member id HERE0001").count(),
+            2,
+            "{text}"
+        );
     }
 
     /// A look-alike message has its own alarm kind, so it cannot rate-limit the
     /// mismatch alarms; an id pinned in both lists raises once, not twice.
     #[test]
     fn contradicted_pins_have_their_own_alarm_and_shared_ids_raise_once() {
+        let _alarms = crate::alarm::scoped();
         let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
         let pair = |id: &str, key: &str| crate::config::PinnedIdentity {
             id: id.into(),
@@ -18537,6 +18609,7 @@ esac
                         counters: counters.clone(),
                         drift_read: tuning.drift_read,
                         deputy_reread: tuning.deputy_reread,
+                        roster_read: std::sync::atomic::AtomicBool::new(false),
                     }
                     .run(
                         receiver,

@@ -149,7 +149,7 @@ struct Inner {
     /// The hook threads started, so a test can wait for them instead of
     /// sleeping on a clock.
     #[cfg(test)]
-    hook_threads: Vec<std::thread::JoinHandle<()>>,
+    hook_threads: Vec<std::thread::JoinHandle<bool>>,
 }
 
 /// Longest an alarm hook may run before it is killed.
@@ -215,11 +215,14 @@ impl Alarms {
     }
 
     fn emit(&self, kind: AlarmKind, detail: &str, always: bool) -> bool {
-        self.emit_with(kind, detail, always, false, false)
+        self.emit_with(kind, detail, always, false, false).0
     }
 
     /// `wait_hook`: wait for the hook (up to `HOOK_TIMEOUT`) before returning,
-    /// for an alarm the process exits right after.
+    /// for an alarm the process exits right after. Returns whether the alarm
+    /// was written and, when the hook was waited for, whether it succeeded
+    /// (`None`: no hook ran or it was not waited for; a hook that is configured
+    /// but could not be started is `Some(false)`).
     fn emit_with(
         &self,
         kind: AlarmKind,
@@ -227,10 +230,10 @@ impl Alarms {
         always: bool,
         always_hook: bool,
         wait_hook: bool,
-    ) -> bool {
+    ) -> (bool, Option<bool>) {
         let (written, sink, counts, hook) = {
             let Ok(mut inner) = self.inner.lock() else {
-                return false;
+                return (false, None);
             };
             *inner.counts.entry(kind).or_insert(0) += 1;
             if kind == AlarmKind::ModelCallFailing {
@@ -271,10 +274,12 @@ impl Alarms {
             }
         }
         if !written {
-            return false;
+            return (false, None);
         }
         tracing::error!(alarm = ?kind, detail, count = counts.get(&kind).copied().unwrap_or(0), "ALARM");
+        let hook_ran = hook.is_some();
         let thread = hook.and_then(|hook| run_hook(hook, kind, detail, HOOK_TIMEOUT));
+        let mut hook_ok = (wait_hook && hook_ran && thread.is_none()).then_some(false);
         if let Some(path) = sink {
             let line = serde_json::json!({
                 "recorded_at": chrono::Utc::now(),
@@ -293,7 +298,7 @@ impl Alarms {
         }
         if let Some(thread) = thread {
             if wait_hook {
-                let _ = thread.join();
+                hook_ok = Some(thread.join().unwrap_or(false));
             } else {
                 #[cfg(test)]
                 if let Ok(mut inner) = self.inner.lock() {
@@ -301,7 +306,7 @@ impl Alarms {
                 }
             }
         }
-        true
+        (true, hook_ok)
     }
 
     /// As `record`, and also runs the hook EVERY time, with no rate limit of
@@ -310,6 +315,18 @@ impl Alarms {
     /// a later event and a restart loses nothing.
     pub fn raise_each(&self, kind: AlarmKind, detail: &str) {
         self.emit_with(kind, detail, true, true, false);
+    }
+
+    /// A standing condition that has just appeared: written, and the hook run
+    /// and WAITED for (up to `HOOK_TIMEOUT`). Returns whether the operator was
+    /// reached: the hook succeeded, or there is no hook and the record is all
+    /// there is. A caller that alarms a condition only once must retry it while
+    /// this is false, or a hook failure loses the notice for good.
+    pub fn notify_condition(&self, kind: AlarmKind, detail: &str) -> bool {
+        match self.emit_with(kind, detail, true, true, true) {
+            (_, Some(ok)) => ok,
+            (written, None) => written,
+        }
     }
 
     /// As `record`, and runs the hook every time and WAITS for it (up to
@@ -365,7 +382,7 @@ fn run_hook(
     kind: AlarmKind,
     detail: &str,
     timeout: Duration,
-) -> Option<std::thread::JoinHandle<()>> {
+) -> Option<std::thread::JoinHandle<bool>> {
     let kind_name = serde_json::to_value(kind)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
@@ -404,7 +421,7 @@ fn run_hook(
                 Ok(child) => child,
                 Err(error) => {
                     tracing::error!(error = %error, hook = %hook.display(), "could not start the alarm hook");
-                    return;
+                    return false;
                 }
             };
             let started = Instant::now();
@@ -414,7 +431,7 @@ fn run_hook(
                         if !status.success() {
                             tracing::error!(%status, hook = %hook.display(), "the alarm hook failed");
                         }
-                        return;
+                        return status.success();
                     }
                     Ok(None) if started.elapsed() >= timeout => {
                         // The group id is the child's pid.
@@ -424,12 +441,12 @@ fn run_hook(
                         let _ = child.kill();
                         let _ = child.wait();
                         tracing::error!(hook = %hook.display(), "the alarm hook timed out and was killed");
-                        return;
+                        return false;
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(100)),
                     Err(error) => {
                         tracing::error!(error = %error, "could not wait for the alarm hook");
-                        return;
+                        return false;
                     }
                 }
             }
@@ -494,11 +511,9 @@ pub fn record(kind: AlarmKind, detail: &str) {
     with_alarms(|alarms| alarms.record(kind, detail));
 }
 
-/// A standing condition that has just appeared: written and handed to the hook
-/// every time. The caller alarms each condition once, when it starts (see
-/// `ModerationState::standing_alarms`), so this is not called per pass.
-pub fn raise_each(kind: AlarmKind, detail: &str) {
-    with_alarms(|alarms| alarms.raise_each(kind, detail));
+/// See [`Alarms::notify_condition`].
+pub fn notify_condition(kind: AlarmKind, detail: &str) -> bool {
+    with_alarms(|alarms| alarms.notify_condition(kind, detail))
 }
 
 /// An alarm the process exits right after: recorded, and the hook run to
