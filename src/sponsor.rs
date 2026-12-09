@@ -1296,7 +1296,9 @@ impl Sponsor {
                     ""
                 },
             );
-            crate::alarm::record(crate::alarm::AlarmKind::InviterBansThreshold, &detail);
+            // One notice per inviter: `record` would let a second inviter in the
+            // same sweep be marked alerted without reaching the hook.
+            crate::alarm::raise_each(crate::alarm::AlarmKind::InviterBansThreshold, &detail);
             let decision_id = format!("inviter-alert-{}-{count}", short_hash(&inviter));
             self.append_audit(&SponsorAuditRecord {
                 schema_version: 1,

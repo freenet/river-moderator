@@ -146,11 +146,21 @@ struct Inner {
     last_hooked: BTreeMap<AlarmKind, Instant>,
     /// `ModelCallFailing` was raised and no call has worked since.
     model_failing: bool,
+    /// The current outage's alarm has reached the hook.
+    outage_hooked: bool,
+    /// Bumped by every working call, so a failure that raced a success cannot
+    /// mark the NEXT outage as already hooked.
+    outage_epoch: u64,
+    /// When each `(kind, key)` passed to `raise_keyed` was last written.
+    keyed: BTreeMap<(AlarmKind, String), Instant>,
     /// The hook threads started, so a test can wait for them instead of
     /// sleeping on a clock.
     #[cfg(test)]
     hook_threads: Vec<std::thread::JoinHandle<bool>>,
 }
+
+/// Most `(kind, key)` entries `raise_keyed` remembers at once.
+const MAX_KEYED: usize = 10_000;
 
 /// Longest an alarm hook may run before it is killed.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -185,12 +195,115 @@ impl Alarms {
         }
     }
 
+    /// A model call failed. The first failure of an outage is written; later
+    /// ones are counted only, except that while the outage has not yet reached
+    /// the hook (the per-kind hook interval was still running from an earlier
+    /// outage) each failure tries again through the rate-limited path. The next
+    /// working call ends the outage (`model_call_succeeded`).
+    pub fn model_call_failed(&self, detail: &str) {
+        let kind = AlarmKind::ModelCallFailing;
+        let (failing, hooked, epoch) = self
+            .inner
+            .lock()
+            .map(|inner| (inner.model_failing, inner.outage_hooked, inner.outage_epoch))
+            .unwrap_or((false, false, 0));
+        if failing && hooked {
+            self.bump(kind);
+            return;
+        }
+        let (written, _, handled) = self.emit_full(kind, detail, !failing, false, false);
+        if written && handled {
+            if let Ok(mut inner) = self.inner.lock() {
+                // Only if no call worked meanwhile: that ended this outage.
+                if inner.outage_epoch == epoch {
+                    inner.outage_hooked = true;
+                }
+            }
+        }
+    }
+
+    /// For a condition that a message or call can repeat many times while it
+    /// lasts (a spent budget, one member's wrong clock): written, and handed to
+    /// the hook, once per `key` per `window`; every repeat is still counted.
+    /// Held in memory, so a restart writes it once more. A different key is
+    /// its own alarm, so one condition cannot rate-limit another away.
+    /// `window` is at most a day: older entries are pruned.
+    ///
+    /// `each_hooked`: every written one runs the hook. Pass it only for a key
+    /// set the code bounds (a refusal kind, a budget period); for keys a
+    /// member can mint (their own id) the hook keeps its per-kind interval, so
+    /// many identities cannot start a hook process each.
+    pub fn raise_keyed(
+        &self,
+        kind: AlarmKind,
+        key: &str,
+        window: Duration,
+        each_hooked: bool,
+        detail: &str,
+    ) {
+        let due = self
+            .inner
+            .lock()
+            .map(|mut inner| {
+                let now = Instant::now();
+                inner
+                    .keyed
+                    .retain(|_, last| now.duration_since(*last) < Duration::from_secs(86_400));
+                if inner.keyed.len() >= MAX_KEYED {
+                    // Past the cap: the per-kind limiter decides, as `raise`.
+                    return None;
+                }
+                let entry = (kind, key.to_owned());
+                let due = inner
+                    .keyed
+                    .get(&entry)
+                    .is_none_or(|last| now.duration_since(*last) >= window);
+                if due {
+                    inner.keyed.insert(entry, now);
+                }
+                Some(due)
+            })
+            .unwrap_or(Some(true));
+        match due {
+            Some(true) => {
+                self.emit_with(kind, detail, true, each_hooked, false);
+            }
+            Some(false) => self.bump(kind),
+            None => {
+                self.raise(kind, detail);
+            }
+        }
+    }
+
+    /// Count an occurrence without writing it.
+    fn bump(&self, kind: AlarmKind) {
+        let (sink, counts) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return;
+            };
+            *inner.counts.entry(kind).or_insert(0) += 1;
+            (inner.sink.clone(), inner.counts.clone())
+        };
+        if let Some(path) = &sink {
+            let counters = path.with_extension("counters.json");
+            if let Err(error) =
+                std::fs::write(&counters, serde_json::to_vec(&counts).unwrap_or_default())
+            {
+                tracing::error!(error = %error, "could not write the alarm counters");
+            }
+        }
+    }
+
     /// A model call worked. If an outage was announced, say it is over.
     pub fn model_call_succeeded(&self) {
         let was_failing = self
             .inner
             .lock()
-            .map(|mut inner| std::mem::take(&mut inner.model_failing))
+            .map(|mut inner| {
+                inner.outage_hooked = false;
+                inner.outage_epoch = inner.outage_epoch.wrapping_add(1);
+                std::mem::take(&mut inner.model_failing)
+            })
             .unwrap_or(false);
         if was_failing {
             self.record(
@@ -231,9 +344,23 @@ impl Alarms {
         always_hook: bool,
         wait_hook: bool,
     ) -> (bool, Option<bool>) {
-        let (written, sink, counts, hook) = {
+        let (written, hook_ok, _) = self.emit_full(kind, detail, always, always_hook, wait_hook);
+        (written, hook_ok)
+    }
+
+    /// As `emit_with`, and also whether the operator's hook was dealt with:
+    /// started (or there is none configured).
+    fn emit_full(
+        &self,
+        kind: AlarmKind,
+        detail: &str,
+        always: bool,
+        always_hook: bool,
+        wait_hook: bool,
+    ) -> (bool, Option<bool>, bool) {
+        let (written, sink, counts, hook, hook_configured) = {
             let Ok(mut inner) = self.inner.lock() else {
-                return (false, None);
+                return (false, None, false);
             };
             *inner.counts.entry(kind).or_insert(0) += 1;
             if kind == AlarmKind::ModelCallFailing {
@@ -263,7 +390,14 @@ impl Alarms {
                 inner.last_hooked.insert(kind, now);
             }
             let hook = if hook_due { inner.hook.clone() } else { None };
-            (due, inner.sink.clone(), inner.counts.clone(), hook)
+            let hook_configured = inner.hook.is_some();
+            (
+                due,
+                inner.sink.clone(),
+                inner.counts.clone(),
+                hook,
+                hook_configured,
+            )
         };
         if let Some(path) = &sink {
             let counters = path.with_extension("counters.json");
@@ -274,11 +408,12 @@ impl Alarms {
             }
         }
         if !written {
-            return (false, None);
+            return (false, None, false);
         }
         tracing::error!(alarm = ?kind, detail, count = counts.get(&kind).copied().unwrap_or(0), "ALARM");
         let hook_ran = hook.is_some();
         let thread = hook.and_then(|hook| run_hook(hook, kind, detail, HOOK_TIMEOUT));
+        let hook_handled = !hook_configured || thread.is_some();
         let mut hook_ok = (wait_hook && hook_ran && thread.is_none()).then_some(false);
         if let Some(path) = sink {
             let line = serde_json::json!({
@@ -306,7 +441,7 @@ impl Alarms {
                 }
             }
         }
-        (true, hook_ok)
+        (true, hook_ok, hook_handled)
     }
 
     /// As `record`, and also runs the hook EVERY time, with no rate limit of
@@ -506,6 +641,16 @@ pub fn raise(kind: AlarmKind, detail: &str) -> bool {
     with_alarms(|alarms| alarms.raise(kind, detail))
 }
 
+/// See [`Alarms::raise_keyed`].
+pub fn raise_keyed(kind: AlarmKind, key: &str, window: Duration, each_hooked: bool, detail: &str) {
+    with_alarms(|alarms| alarms.raise_keyed(kind, key, window, each_hooked, detail));
+}
+
+/// See [`Alarms::model_call_failed`].
+pub fn model_call_failed(detail: &str) {
+    with_alarms(|alarms| alarms.model_call_failed(detail));
+}
+
 /// An event that must be in the audit record every time (never rate limited).
 pub fn record(kind: AlarmKind, detail: &str) {
     with_alarms(|alarms| alarms.record(kind, detail));
@@ -653,6 +798,138 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// A condition every message repeats (a spent budget, one member's wrong
+    /// clock) reaches the hook once per key per window, however often it is
+    /// raised and however short the per-kind interval; another key is its own
+    /// notice; every repeat is counted.
+    #[cfg(unix)]
+    #[test]
+    fn a_keyed_alarm_is_hooked_once_per_key_not_per_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let alarms = Alarms::new();
+        alarms.configure(Duration::ZERO, None);
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$1|$2\" >> {}", out.display()),
+        )));
+        let day = Duration::from_secs(86_400);
+        for _ in 0..5 {
+            alarms.raise_keyed(
+                AlarmKind::ModelBudgetExhausted,
+                "DailySpend",
+                day,
+                true,
+                "spent",
+            );
+        }
+        alarms.raise_keyed(
+            AlarmKind::ModelBudgetExhausted,
+            "MonthlySpend",
+            day,
+            true,
+            "month",
+        );
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("model_budget_exhausted|spent"));
+        assert!(text.contains("model_budget_exhausted|month"));
+        assert_eq!(alarms.count(AlarmKind::ModelBudgetExhausted), 6);
+        // A zero window means every raise is due.
+        alarms.raise_keyed(
+            AlarmKind::FutureDatedNewcomer,
+            "M",
+            Duration::ZERO,
+            true,
+            "a",
+        );
+        alarms.raise_keyed(
+            AlarmKind::FutureDatedNewcomer,
+            "M",
+            Duration::ZERO,
+            true,
+            "b",
+        );
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.lines().count(), 4, "{text}");
+    }
+
+    /// A second outage that starts while the per-kind hook interval is still
+    /// running from the first is not lost: a later failure of it reaches the
+    /// hook once the interval has passed.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_outage_inside_the_hook_interval_still_reaches_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let alarms = Alarms::new();
+        alarms.configure(Duration::from_secs(2), None);
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$1|$2\" >> {}", out.display()),
+        )));
+        alarms.model_call_failed("blip");
+        alarms.model_call_succeeded();
+        alarms.model_call_failed("real outage");
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert!(!text.contains("real outage"), "inside the interval: {text}");
+        std::thread::sleep(Duration::from_millis(2_100));
+        alarms.model_call_failed("real outage");
+        alarms.model_call_failed("real outage");
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            text.matches("model_call_failing|real outage").count(),
+            1,
+            "{text}"
+        );
+        // Once told, the rest of the outage is only counted.
+        std::thread::sleep(Duration::from_millis(2_100));
+        alarms.model_call_failed("real outage");
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches("model_call_failing").count(), 2, "{text}");
+    }
+
+    /// An outage of model calls is told once, not once per failed call; the
+    /// next outage after a working call is told again.
+    #[cfg(unix)]
+    #[test]
+    fn a_model_outage_is_told_once_per_outage() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let alarms = Alarms::new();
+        alarms.configure(Duration::ZERO, None);
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$1\" >> {}", out.display()),
+        )));
+        for _ in 0..4 {
+            alarms.model_call_failed("down");
+        }
+        alarms.model_call_succeeded();
+        alarms.model_call_failed("down again");
+        alarms.model_call_failed("down again");
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        // Hooks run on their own threads, so compare without order.
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            vec![
+                "model_call_failing",
+                "model_call_failing",
+                "model_call_recovered"
+            ],
+            "{text}"
+        );
+        assert_eq!(alarms.count(AlarmKind::ModelCallFailing), 6);
     }
 
     /// The hook receives the kind and detail as arguments and environment, and
