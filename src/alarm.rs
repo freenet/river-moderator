@@ -321,7 +321,7 @@ impl Alarms {
 
     /// Wait for every hook thread started so far (tests only).
     #[cfg(test)]
-    fn join_hooks(&self) {
+    pub(crate) fn join_hooks(&self) {
         let threads = self
             .inner
             .lock()
@@ -492,6 +492,13 @@ pub fn raise(kind: AlarmKind, detail: &str) -> bool {
 /// An event that must be in the audit record every time (never rate limited).
 pub fn record(kind: AlarmKind, detail: &str) {
     with_alarms(|alarms| alarms.record(kind, detail));
+}
+
+/// A standing condition that has just appeared: written and handed to the hook
+/// every time. The caller alarms each condition once, when it starts (see
+/// `ModerationState::standing_alarms`), so this is not called per pass.
+pub fn raise_each(kind: AlarmKind, detail: &str) {
+    with_alarms(|alarms| alarms.raise_each(kind, detail));
 }
 
 /// An alarm the process exits right after: recorded, and the hook run to

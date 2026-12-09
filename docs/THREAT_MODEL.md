@@ -139,7 +139,12 @@ differently.
   more than one key, a pinned key the room does not list, or a key listed
   under a pinned label that is not the pinned key (and when a message arrives
   that way). A service id with no pinned key fails config validation.
-  `author_key_missing` is raised when a message arrives without an author key.
+  Each mismatch is a standing condition, so it is raised once when it first
+  appears, not on every refresh; the conditions in force are kept in the state
+  database, so a restart does not raise them again, and one that clears and
+  returns is raised again. A roster that lists nobody (not read yet) is not
+  checked. `author_key_missing` is raised when a message arrives without an
+  author key, at most once a day; `roster_snapshot_empty` once.
   A startup error lists configured ids that have no pinned key.
 - The same-name check tells members apart by key, and treats a different key
   listed under the author's own label as a collision.
