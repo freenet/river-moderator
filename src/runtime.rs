@@ -1819,6 +1819,11 @@ impl RosterEvents {
                     // older copy of the room than the resync was.
                     let merged = snapshot.merged_with(&fresh, kind != ReadKind::Periodic);
                     outcome.work.full_read |= kind == ReadKind::Periodic;
+                    if kind == ReadKind::Periodic {
+                        // A full read of the room, as a resync is.
+                        self.roster_read
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if merged.same_rows(snapshot) {
                         continue;
                     }
@@ -6181,12 +6186,19 @@ fn check_configured_identities(config: &Config, state: &ModerationState, roster:
     // pass instead of losing it.
     for detail in current.difference(&recorded) {
         if write_failing {
-            crate::alarm::raise(kind, detail);
-            told.insert(detail.clone());
+            // Rate limited: only one that was actually written counts as told.
+            if crate::alarm::raise(kind, detail) {
+                told.insert(detail.clone());
+            }
         } else if crate::alarm::notify_condition(kind, detail) {
             // Each new condition gets its own hook run: two ids going stale in
             // one pass must not rate-limit each other away.
             told.insert(detail.clone());
+        } else {
+            // The hook failed or hung (each wait is bounded by its timeout).
+            // The rest are retried on the next pass with this one, so a broken
+            // hook stalls a pass by one timeout at most, not one per condition.
+            break;
         }
     }
     for detail in recorded.difference(&current) {
@@ -18609,6 +18621,8 @@ esac
                         counters: counters.clone(),
                         drift_read: tuning.drift_read,
                         deputy_reread: tuning.deputy_reread,
+                        // As after a failed startup read: the first resync
+                        // (or periodic read) enables the identity check.
                         roster_read: std::sync::atomic::AtomicBool::new(false),
                     }
                     .run(
