@@ -6184,21 +6184,25 @@ fn check_configured_identities(config: &Config, state: &ModerationState, roster:
         current.intersection(&recorded).cloned().collect();
     // Alarm before recording: a crash in between repeats an alarm on the next
     // pass instead of losing it.
+    let mut hook_failed = false;
     for detail in current.difference(&recorded) {
         if write_failing {
             // Rate limited: only one that was actually written counts as told.
             if crate::alarm::raise(kind, detail) {
                 told.insert(detail.clone());
             }
+        } else if hook_failed {
+            // The hook failed or hung this pass. Still write the rest and hand
+            // each to the hook, without waiting, so a broken hook stalls a
+            // pass by one timeout at most. Not told, so retried next pass: a
+            // repeat while the hook is broken beats a lost alarm.
+            crate::alarm::raise_each(kind, detail);
         } else if crate::alarm::notify_condition(kind, detail) {
             // Each new condition gets its own hook run: two ids going stale in
             // one pass must not rate-limit each other away.
             told.insert(detail.clone());
         } else {
-            // The hook failed or hung (each wait is bounded by its timeout).
-            // The rest are retried on the next pass with this one, so a broken
-            // hook stalls a pass by one timeout at most, not one per condition.
-            break;
+            hook_failed = true;
         }
     }
     for detail in recorded.difference(&current) {

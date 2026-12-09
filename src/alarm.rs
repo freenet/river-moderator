@@ -511,6 +511,11 @@ pub fn record(kind: AlarmKind, detail: &str) {
     with_alarms(|alarms| alarms.record(kind, detail));
 }
 
+/// See [`Alarms::raise_each`].
+pub fn raise_each(kind: AlarmKind, detail: &str) {
+    with_alarms(|alarms| alarms.raise_each(kind, detail));
+}
+
 /// See [`Alarms::notify_condition`].
 pub fn notify_condition(kind: AlarmKind, detail: &str) -> bool {
     with_alarms(|alarms| alarms.notify_condition(kind, detail))
