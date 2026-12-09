@@ -1310,8 +1310,10 @@ pub struct PolicyConfig {
     /// that kind inside the window are counted but not logged or recorded.
     #[serde(default = "default_alarm_interval_seconds")]
     pub alarm_interval_seconds: u64,
-    /// An executable run for each alarm that is WRITTEN (so at most once per
-    /// kind per `alarm_interval_seconds`), as `<hook> <alarm_kind> <detail>`
+    /// An executable run for each alarm that is WRITTEN, as a rule at most
+    /// once per kind per `alarm_interval_seconds` (distinct conditions and
+    /// events that must each be told run it every time; see `alarm.rs`), as
+    /// `<hook> <alarm_kind> <detail>`
     /// with `ALARM_KIND` and `ALARM_DETAIL` in its environment. Fire and
     /// forget: it is killed after 30 seconds and its failure only logs. It
     /// runs inside the service's sandbox, so it must be self-contained.

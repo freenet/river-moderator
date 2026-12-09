@@ -3911,6 +3911,8 @@ async fn future_dated_provisional(
             AlarmKind::FutureDatedNewcomer,
             &message.author_id,
             std::time::Duration::from_secs(86_400),
+            // Members mint these keys: the hook keeps its per-kind interval.
+            false,
             &format!(
                 "provisional member {} sent a message dated {skew_seconds}s ahead; not banned (possible wrong clock), the wrong-clock notice handling applies",
                 message.author_id
@@ -8679,8 +8681,9 @@ fn tier_screening_within_budget(budgets: &BudgetLedger, config: &Config) -> Resu
         // Every message repeats this while the budget lasts: once a day.
         crate::alarm::raise_keyed(
             crate::alarm::AlarmKind::ModelBudgetExhausted,
-            "tier-screening-share",
+            &format!("tier-screening-share:{}", Utc::now().format("%Y-%m-%d")),
             std::time::Duration::from_secs(86_400),
+            true,
             "model spend is past the tier-screening share of the budget; ordinary messages are no longer screened",
         );
     }
@@ -8931,10 +8934,20 @@ async fn on_model_failure(
         ),
         _ => {
             let detail: String = format!("{error:#}").chars().take(80).collect();
-            // Written once per outage, not once per failed call.
-            crate::alarm::model_call_failed(&format!(
+            let text = format!(
                 "a model call failed ({detail}); newcomers are covered only by the zero-cost fallback rules"
-            ));
+            );
+            if matches!(
+                error.downcast_ref::<BudgetDenied>(),
+                Some(BudgetDenied::Ledger(_))
+            ) {
+                // The budget ledger itself failed: no call is made, so none can
+                // end an "outage". Rate limited per kind, as before.
+                crate::alarm::raise(crate::alarm::AlarmKind::ModelCallFailing, &text);
+            } else {
+                // Written once per outage, not once per failed call.
+                crate::alarm::model_call_failed(&text);
+            }
             (Cause::ModelFailure, format!("model call failed: {detail}"))
         }
     };
@@ -9264,12 +9277,20 @@ fn alarm_for_denied_reservation(
     // Every refused call repeats these while the cap lasts: each refusal kind
     // is written once a day, and a different one is its own alarm.
     let day = std::time::Duration::from_secs(86_400);
-    let key = format!("{denied:?}");
+    let hour = std::time::Duration::from_secs(3_600);
+    // Keyed on the budget period too, so the next day's (or month's)
+    // exhaustion is told even inside 24 hours of the last one.
+    let now = Utc::now();
+    let key = match denied {
+        MonthlySpend => format!("{denied:?}:{}", now.format("%Y-%m")),
+        _ => format!("{denied:?}:{}", now.format("%Y-%m-%d")),
+    };
     if lane == BudgetLane::Newcomer && denied.is_lane_exhaustion() {
         raise_keyed(
             AlarmKind::NewcomerBudgetExhausted,
             &key,
             day,
+            true,
             &format!(
                 "newcomer model budget spent ({denied}); provisional authors are no longer screened by the model, only the zero-cost fallback rule applies; last author {author_id}"
             ),
@@ -9282,14 +9303,23 @@ fn alarm_for_denied_reservation(
                 AlarmKind::ModelBudgetExhausted,
                 &key,
                 day,
+                true,
                 &format!("model spend cap reached ({denied}); messages go unmoderated"),
             );
         }
         RequestsMinute | RequestsHour | RequestsDay | RequestsAuthorHour => {
+            // The short caps are passing throttles: a burst later in the day
+            // is its own notice.
+            let window = if matches!(denied, RequestsDay) {
+                day
+            } else {
+                hour
+            };
             raise_keyed(
                 AlarmKind::ModelRateLimited,
                 &key,
-                day,
+                window,
+                true,
                 &format!("model request limit reached ({denied}); last author {author_id}"),
             );
         }
