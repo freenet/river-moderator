@@ -11456,6 +11456,29 @@ mod tests {
         );
     }
 
+    /// By default a clock a few minutes fast is not an offence, and does not hide
+    /// an image behind one.
+    #[test]
+    fn a_clock_a_few_minutes_fast_is_not_an_offence() {
+        let policy = Config::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/config.example.toml"
+        )))
+        .unwrap()
+        .policy;
+        let reason = |content, skew| self_delete_reason(content, skew, &policy, true);
+        assert_eq!(reason("hello", 125), None);
+        assert_eq!(reason("hello", 300), None);
+        assert_eq!(
+            reason("hello", 301),
+            Some(SelfDeleteReason::FutureTimestamp)
+        );
+        assert_eq!(
+            reason("![x](https://example.com/x.png)", 125),
+            Some(SelfDeleteReason::EmbeddedImage)
+        );
+    }
+
     /// Which rule a message trips, including where a flagged link sits in the
     /// order and that it is skipped when the author is not to be asked.
     #[test]

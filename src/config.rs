@@ -1069,7 +1069,7 @@ impl NewcomerLimits {
 }
 
 fn default_future_timestamp_seconds() -> i64 {
-    60
+    300
 }
 
 fn default_future_timestamp_grace_seconds() -> u64 {
@@ -1196,15 +1196,11 @@ pub struct PolicyConfig {
     /// How far ahead of local observation a claimed timestamp may be before the
     /// message is treated as pinning itself to the bottom of the room.
     ///
-    /// Measured against 2523 production messages: 97.7% land within +/-1 minute
-    /// and the 99th percentile is +5 SECONDS, so 60s is still an order of
-    /// magnitude beyond normal drift.
-    ///
-    /// Set to 60 rather than a looser bound because the damage does not depend
-    /// on intent: any future dating pushes the message out of order in the UI,
-    /// and an accidental one is just as disruptive to read past as a deliberate
-    /// one. In the sample this catches one extra author (61s, 61s, 67s ahead)
-    /// alongside the three that were an hour or more out.
+    /// A message dated five minutes ahead or less is out of order only until
+    /// that time comes, about when its author would be removed for not deleting
+    /// it. At 60 seconds, the earlier bound, newcomers whose clock was two
+    /// minutes fast were told to delete their first message within two minutes
+    /// or lose access.
     #[serde(default = "default_future_timestamp_seconds")]
     pub future_timestamp_seconds: i64,
     /// How long the author has to delete a future-dated message before a

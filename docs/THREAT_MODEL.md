@@ -37,7 +37,8 @@ The design assumes an attacker knows the complete source code, prompts, model na
   post processed first, does not disqualify it. A member pruned for
   inactivity who rejoins writes a second join notice, which is not their
   first message and is judged; River offers no way to delete a join notice,
-  so with a fast clock that ends in removal. River reserves a
+  so with a clock more than `future_timestamp_seconds` (default five minutes)
+  fast that ends in removal. River reserves a
   leave event that will carry the client's clock the same way; when it ships,
   it needs the same treatment or a fast-clocked leaver is warned and removed.
 - The first local observation time is the rate-limit clock and must be persisted so reconnects and restarts cannot reset it.
