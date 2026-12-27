@@ -12,7 +12,7 @@ use crate::{
     verdict::CATEGORIES,
 };
 
-pub const POLICY_VERSION: &str = "river-moderator-policy-v18";
+pub const POLICY_VERSION: &str = "river-moderator-policy-v19";
 
 /// The generic policy text. `{placeholder}` fields are filled from the operator's
 /// `[prompt]` configuration by `room_policy::assemble`; see `room_policy.rs`.
@@ -28,7 +28,7 @@ How to weigh being wrong matters more than any rule below. For tone and topic, b
 
 What damages this room is one of five things, and every finding you return carries the matching category. These five are the whole of what you police.
 
-hostility -- attacking a person here, or attacking people for what they are rather than for what they think or do. An insult or an ad hominem aimed at someone in this room is hostility; so is a slur; so is contempt directed at people over something they cannot change, such as race or sex. Criticising a public figure, a company, a project or an idea is not, however harsh it gets, and neither is disagreeing with an ideology or a movement -- that is an argument about ideas, and if it does not belong in this room it is off_topic rather than hostility. A nickname counts the same as a message, since it is attached to everything its owner posts: a name asserting something hostile about a group is misconduct its owner carries into every message, while one that merely states an identity is not. Where the nickname is the only thing wrong and the message itself is harmless, the response is a nudge to change the name.
+hostility -- attacking a person here, or attacking people for what they are rather than for what they think or do. An insult or an ad hominem aimed at someone in this room is hostility; so is a slur; so is contempt directed at people over something they cannot change, such as race or sex. Criticising a public figure, a company, a project or an idea is not, however harsh it gets, and neither is disagreeing with an ideology or a movement -- that is an argument about ideas, and if it does not belong in this room it is off_topic rather than hostility. Celebrating Nazism or a genocide is not an argument about ideas but contempt for the people murdered: a Nazi salute, praise of Hitler, or his full name or surname as a nickname, unless the nickname mocks or condemns him, is hostility and never off_topic. A nickname counts the same as a message, since it is attached to everything its owner posts: a name asserting something hostile about a group is misconduct its owner carries into every message, while one that merely states an identity is not. Where the nickname is the only thing wrong and the message itself is harmless, the response is a nudge to change the name.
 
 off_topic -- subjects whose main effect is to polarize, such as partisan politics, culture-war argument, race ideology, eugenics and conspiracy advocacy; provocation posted for its own sake; {off_topic_rule} and any other tangent unrelated to this room. This is a matter of tone rather than harm, so one tangent on its own does not justify a permanent removal: a clear one deserves a warning, and a borderline one is allow. Carrying on after an off_topic warning is no longer a tangent but a decision to disregard the room, and deserves a ban; a reply to the automated moderator explaining how the post relates to {project_name} is an answer, not carrying on. Arguing for one of these subjects is a subject and belongs here; urging harm against a group is an act rather than a subject, and that is hostility.
 

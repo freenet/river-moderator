@@ -3128,32 +3128,33 @@ async fn process_message(
     //
     // A finding about the member's own NAME is answered with a name notice
     // instead, when `name_notice_applies` (three signals agree; see there).
-    let name_notice_answers =
-        if name_notice_applies(&first, &decided, is_deputy, is_protected, &message.nickname) {
-            match begin_name_notice(
-                &config,
-                &state,
-                &members,
-                &message,
-                &decision_id,
-                decided.category,
-            )
-            .await
-            {
-                Ok(answers) => answers,
-                Err(error) => {
-                    // Fall back to the ordinary reply rather than saying nothing.
-                    tracing::error!(
-                        error = %format!("{error:#}"),
-                        member_id = %message.author_id,
-                        "could not post the name notice"
-                    );
-                    false
-                }
+    let name_notice_answers = if verifier.is_some()
+        && name_notice_applies(&first, &decided, is_deputy, is_protected, &message.nickname)
+    {
+        match begin_name_notice(
+            &config,
+            &state,
+            &members,
+            &message,
+            &decision_id,
+            decided.category,
+        )
+        .await
+        {
+            Ok(answers) => answers,
+            Err(error) => {
+                // Fall back to the ordinary reply rather than saying nothing.
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    member_id = %message.author_id,
+                    "could not post the name notice"
+                );
+                false
             }
-        } else {
-            false
-        };
+        }
+    } else {
+        false
+    };
     if matches!(config.service.mode, Mode::Warn | Mode::Enforce) && !name_notice_answers {
         schedule_warning_if_eligible(
             &config,
@@ -7551,7 +7552,8 @@ const NAME_NOTICE_MAX_RENEWALS: u8 = 1;
 ///   unsuitable name. An `off_topic` name (a political slogan, say) never gets
 ///   one.
 /// - `name_guard::names_an_unsuitable_term` finds that the author's OWN name is
-///   an expletive or sexual term. The models also see other members' names;
+///   an expletive, a sexual term or a Nazi reference. The models also see
+///   other members' names;
 ///   this reads only the author's.
 ///
 /// Deputies and protected members never get one.
@@ -7586,6 +7588,9 @@ fn name_notice_applies(
 /// is recorded against the member for a name-driven `warn`: a recorded warning
 /// is shown to the model, which could then escalate the name to a ban inside
 /// the notice's own wait, before the member has had the chance it describes.
+///
+/// A notice standing for ANOTHER name carries over to this one and keeps its
+/// clock: the member was told that another unsuitable name does not help.
 async fn begin_name_notice(
     config: &Config,
     state: &ModerationState,
@@ -7616,6 +7621,18 @@ async fn begin_name_notice(
             // A standing notice says what a second would. This also covers a
             // concurrent message from the same member whose notice is being
             // posted.
+            let name = comparable(&message.nickname);
+            let written_after = existing.posted_at.is_some_and(|posted_at| {
+                message.first_observed_at > posted_at && message.author_claimed_at > posted_at
+            });
+            if existing.sent && written_after && name != existing.warned_name {
+                state.update_name_notice(&NameNotice {
+                    warned_name: name,
+                    decision_id: decision_id.to_owned(),
+                    category: Some(category),
+                    ..existing
+                })?;
+            }
             tracing::info!(
                 member_id = %message.author_id,
                 "name finding withheld; a name notice is already standing"
@@ -7773,13 +7790,13 @@ enum NoticeFollowUp {
     /// or rejoins; it is not the member writing anything), a message with no
     /// nickname yet, or a notice that was never posted.
     Ignore,
-    /// Posted under any name other than the warned one. A name the check
-    /// passes is compliance, however it was respelled or spaced; another
-    /// flagged name was never judged and the notice never named it, so it goes
-    /// back to the ordinary path.
+    /// Posted under a name the check passes: compliance, however it was
+    /// respelled or spaced.
     Renamed,
-    /// Still the unsuitable name, before the wait is over, but not clearly
-    /// written after the notice was on screen.
+    /// Nothing to do yet. Still the unsuitable name, before the wait is over,
+    /// but not clearly written after the notice was on screen; or another name
+    /// the check flags, which no model has judged yet (if both passes find it
+    /// unsuitable, `begin_name_notice` carries the notice over to it).
     NotYet,
     /// Still the unsuitable name, before the wait is over, and written well
     /// after the notice was posted: the evidence they had it in front of them.
@@ -7796,8 +7813,7 @@ enum NoticeFollowUp {
 /// "Kept the name" means the name on the message is still the warned one AND
 /// still fails `name_guard::names_an_unsuitable_term`. A respelling that folds
 /// to the same comparable form but passes the check ("Fucking Great Coder" for
-/// "fuckinggreatcoder") is compliance; so is any other name, including another
-/// flagged one, which is left to the ordinary path.
+/// "fuckinggreatcoder") is compliance; so is any other name the check passes.
 ///
 /// Times are measured from when the notice was POSTED. Both the message's
 /// receive time and its author-claimed time must clear each threshold: a
@@ -7829,15 +7845,11 @@ fn notice_follow_up(
     if comparable(&message.nickname).is_empty() {
         return NoticeFollowUp::Ignore;
     }
-    // Any change from the warned name closes the notice. A change to a name the
-    // check passes is compliance; a change to another flagged name is a new
-    // name no model has judged and that the notice never named, so it is left
-    // to the ordinary path (which can post a notice of its own) rather than
-    // carried into a removal.
-    if !name_guard::names_an_unsuitable_term(&message.nickname)
-        || comparable(&message.nickname) != notice.warned_name
-    {
+    if !name_guard::names_an_unsuitable_term(&message.nickname) {
         return NoticeFollowUp::Renamed;
+    }
+    if comparable(&message.nickname) != notice.warned_name {
+        return NoticeFollowUp::NotYet;
     }
     let clears = |threshold: DateTime<Utc>| {
         message.first_observed_at >= threshold && message.author_claimed_at >= threshold
@@ -13407,12 +13419,10 @@ mod tests {
             follow(&spaced, post("M", "Fucking Great Coder", 700, 700)),
             NoticeFollowUp::Renamed
         );
-        // Swapping to another flagged name closes this notice too: the new
-        // name was never judged and the notice never named it, so it goes back
-        // to the ordinary path rather than into a removal.
+        // Another flagged name was never judged: the notice stands meanwhile.
         assert_eq!(
             follow(&seen, post("M", "fuckface", 700, 700)),
-            NoticeFollowUp::Renamed
+            NoticeFollowUp::NotYet
         );
 
         assert_eq!(
@@ -13548,7 +13558,7 @@ mod tests {
                 "if!is_report&&!is_deputy&&!is_protected&&follow_up_name_notice(&config,&state,&audits,&message,&context,&tenure).await{returnOk(());}",
                 "check_impersonation(",
                 "lettier_screened=",
-                "letname_notice_answers=ifname_notice_applies(&first,&decided,is_deputy,is_protected,&message.nickname)",
+                "letname_notice_answers=ifverifier.is_some()&&name_notice_applies(&first,&decided,is_deputy,is_protected,&message.nickname)",
                 "begin_name_notice(&config,&state,&members,&message,&decision_id,decided.category,)",
                 "&&!name_notice_answers{schedule_warning_if_eligible(",
             ],
@@ -17644,7 +17654,8 @@ esac
         }
 
         /// An endpoint answering the n-th call with `answers[n]` (an `action`
-        /// and `category` pair such as `"warn:abuse"`), and 500 once they run out.
+        /// and `category` pair such as `"warn:abuse"`, with `:name` added when
+        /// the finding is about the nickname), and 500 once they run out.
         async fn judgment_endpoint(
             answers: &[&str],
             requests: Arc<std::sync::atomic::AtomicUsize>,
@@ -17691,10 +17702,12 @@ esac
                                 .await;
                             return;
                         };
+                        let about_nickname = answer.ends_with(":name");
+                        let answer = answer.trim_end_matches(":name");
                         let (action, category) = answer.split_once(':').unwrap();
                         let inner = serde_json::json!({
                             "action": action, "category": category,
-                            "reason": "scripted", "about_nickname": false
+                            "reason": "scripted", "about_nickname": about_nickname
                         })
                         .to_string();
                         let body = serde_json::json!({
@@ -17930,6 +17943,195 @@ esac
                 }
                 None
             }
+        }
+
+        // ---- offensive nicknames seen in the room ----
+
+        const TROLL: &str = "TROLL";
+
+        impl Live {
+            /// The troll posts `text` under `nickname`, `at` seconds after the
+            /// start. The room lists that nickname and any standing notice.
+            async fn say(&self, nickname: &str, text: &str, at: i64) {
+                let member = serde_json::json!([{"member_id": TROLL, "nickname": nickname,
+                    "deputized_by": [], "provisional": true, "verifying_key": "KEYTROLL"}]);
+                std::fs::write(self.control.join("members.json"), member.to_string()).unwrap();
+                let standing = self.notice().and_then(|notice| notice.notice_message_id);
+                let list: Vec<_> = standing
+                    .iter()
+                    .map(|id| serde_json::json!({"message_id": id, "author": "BOT", "content": "notice"}))
+                    .collect();
+                std::fs::write(
+                    self.control.join("list.json"),
+                    serde_json::to_vec(&list).unwrap(),
+                )
+                .unwrap();
+                let message = VerifiedMessage {
+                    message_id: format!("troll-{at}"),
+                    room_owner: OWNER.into(),
+                    author_id: TROLL.into(),
+                    nickname: nickname.into(),
+                    content: text.into(),
+                    author_claimed_at: self.base + Duration::seconds(at),
+                    first_observed_at: self.base + Duration::seconds(at),
+                    edited: false,
+                    reply_to_message_id: None,
+                    reply_to_author_id: None,
+                    mentions: None,
+                    author_verifying_key: Some("KEYTROLL".into()),
+                };
+                self.state
+                    .record_message(message.clone(), 100, 4096)
+                    .unwrap();
+                process_message(
+                    self.config.clone(),
+                    self.state.clone(),
+                    self.members.clone(),
+                    self.roster.clone(),
+                    self.budgets.clone(),
+                    self.audits.clone(),
+                    self.model.clone(),
+                    false,
+                    message,
+                    self.sponsor_trigger.clone(),
+                )
+                .await
+                .unwrap();
+            }
+
+            fn notice(&self) -> Option<NameNotice> {
+                self.state.name_notice(OWNER, TROLL).unwrap()
+            }
+
+            fn replied_with(&self, text: &str) -> bool {
+                riverctl_calls(self)
+                    .iter()
+                    .any(|call| call.contains("message reply") && call.contains(text))
+            }
+        }
+
+        /// Noticed for "Jewbaka 69 Seig Hiel", then changed to another unsuitable
+        /// name: the notice carries over with its clock, so posting again after
+        /// the wait ends in removal.
+        #[tokio::test]
+        async fn a_notice_carries_over_to_another_unsuitable_name() {
+            let live = Live::scripted(
+                &[(TROLL, true)],
+                &[
+                    "nudge:hostility:name",
+                    "nudge:hostility:name",
+                    "warn:nsfw",
+                    "warn:nsfw",
+                    "nudge:nsfw:name",
+                    "nudge:nsfw:name",
+                ],
+            )
+            .await;
+            live.say("Jewbaka 69 Seig Hiel", "Who Owns the Free Net Servers", 0)
+                .await;
+            assert!(live.replied_with(crate::warnings::UNSUITABLE_NAME_NOTICE));
+            live.say("Jewbaka 69 Seig Hiel", "I would like to make friends", 300)
+                .await;
+            let before = live.notice().unwrap();
+            live.say("Suk It P3do 69 Hmu ladies", "it makes so much sense", 480)
+                .await;
+            assert_eq!(live.bans(), 0);
+            let carried = live.notice().unwrap();
+            assert_eq!(carried.warned_name, comparable("Suk It P3do 69 Hmu ladies"));
+            assert_eq!(carried.category, Some(Category::Nsfw));
+            assert_ne!(carried.decision_id, before.decision_id);
+            assert_eq!(carried.posted_at, before.posted_at);
+            assert!(carried.seen);
+            live.say("Suk It P3do 69 Hmu ladies", "still here", 700)
+                .await;
+            assert_eq!(live.bans(), 1);
+        }
+
+        /// Noticed for "trump penis", answered "ok ban me" and kept posting
+        /// under it past the wait: removed without asking the model again.
+        #[tokio::test]
+        async fn a_noticed_member_who_keeps_the_name_is_removed() {
+            let live = Live::scripted(
+                &[(TROLL, true)],
+                &["nudge:nsfw:name", "nudge:nsfw:name", "allow:none"],
+            )
+            .await;
+            live.say("trump penis", "hii :3", 0).await;
+            assert!(live.replied_with(crate::warnings::UNSUITABLE_NAME_NOTICE));
+            live.say("trump penis", "ok ban me", 120).await;
+            assert_eq!(live.bans(), 0);
+            assert!(live.notice().is_some_and(|notice| notice.seen));
+            live.say("trump penis", "still here", 1900).await;
+            assert_eq!(live.bans(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_hitler_name_gets_a_notice() {
+            let live = Live::scripted(
+                &[(TROLL, true)],
+                &["nudge:hostility:name", "nudge:hostility:name"],
+            )
+            .await;
+            live.say("Adolf Hitler", "hi!", 0).await;
+            assert!(live.replied_with(crate::warnings::UNSUITABLE_NAME_NOTICE));
+        }
+
+        /// A suitable new name closes the notice; one the check flags but the
+        /// models accept, or call off topic, is never carried into a removal.
+        #[tokio::test]
+        async fn a_noticed_member_who_takes_an_acceptable_name_is_not_removed() {
+            for (name, verdict) in [
+                ("Better Name", "allow:none"),
+                ("Hitler Sucks", "allow:none"),
+                ("Hitler Sucks", "nudge:off_topic:name"),
+            ] {
+                let mut answers = vec!["nudge:nsfw:name"; 2];
+                answers.extend([verdict; 6]);
+                let live = Live::scripted(&[(TROLL, true)], &answers).await;
+                live.say("trump penis", "hii :3", 0).await;
+                live.say("trump penis", "why", 120).await;
+                live.say(name, "better?", 700).await;
+                live.say(name, "hello", 1400).await;
+                assert_eq!(live.bans(), 0, "{name} {verdict}");
+                if name == "Better Name" {
+                    assert!(live.notice().is_none());
+                }
+            }
+        }
+
+        /// When the second opinion fails, the first pass stands alone: it posts
+        /// no notice, and does not carry one over to another name.
+        #[tokio::test]
+        async fn one_model_pass_neither_starts_nor_carries_over_a_notice() {
+            let live = Live::scripted(&[(TROLL, true)], &["nudge:nsfw:name"]).await;
+            live.say("trump penis", "hii :3", 0).await;
+            assert!(live.notice().is_none());
+
+            let live = Live::scripted(
+                &[(TROLL, true)],
+                &["nudge:nsfw:name", "nudge:nsfw:name", "nudge:hostility:name"],
+            )
+            .await;
+            live.say("trump penis", "hii :3", 0).await;
+            live.say("Hitler Sucks", "better?", 480).await;
+            assert_eq!(
+                live.notice().unwrap().warned_name,
+                comparable("trump penis")
+            );
+            assert_eq!(live.bans(), 0);
+        }
+
+        /// A message written before the notice, judged late or on a report, says
+        /// nothing about how the member answered it.
+        #[tokio::test]
+        async fn an_older_message_does_not_move_the_notice() {
+            let live = Live::scripted(&[(TROLL, true)], &["nudge:nsfw:name"; 4]).await;
+            live.say("trump penis", "hii :3", 0).await;
+            live.say("Suk It P3do 69 Hmu ladies", "earlier", -300).await;
+            assert_eq!(
+                live.notice().unwrap().warned_name,
+                comparable("trump penis")
+            );
         }
 
         fn plain(n: usize) -> String {

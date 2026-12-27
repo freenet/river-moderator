@@ -275,14 +275,17 @@ it after 10 minutes means permanent removal. This is the one path where a model
 judgement below `ban` can end in a ban, so the notice is posted only when all
 of these hold:
 
-- both model passes set `about_nickname`, which the prompt defines as the
+- both model passes ran and set `about_nickname`, which the prompt defines as the
   author's own nickname. The two passes read the same prompt and payload, so
   this is two draws, not two independent judges;
 - the category is `nsfw` or `hostility`;
 - a deterministic check (`name_guard::names_an_unsuitable_term`) finds that
-  the author's OWN name is an expletive or sexual term: the whole name is
-  nothing but listed words, or it is a single word (camel case counts as
-  several) containing an unambiguous term. Names of several words, two-word
+  the author's OWN name is an expletive, a sexual term or a Nazi reference:
+  the whole name is nothing but listed words; it is a single word (camel case
+  counts as several) containing an unambiguous term; one of its words is on a
+  short list with hardly any ordinary reading in a name ("trump penis"); or it
+  names Hitler or carries a Nazi salute, which "Hitler Sucks" does too, so there
+  the models decide. Other names of several words, two-word
   insults ("Fuck Off") among them, are left to the model and the ordinary
   nudge; terms that sit inside ordinary names and surnames are not listed; and
   the slur patterns are not used (several of their entries are also names; a
@@ -308,13 +311,17 @@ when the notice was posted, and only by messages whose receive time AND claimed
 time clear each threshold (an edit, a join notice or another room event riverctl
 renders as text never counts):
 
-- under any other name: the notice is retracted and closed. A name the
-  deterministic check passes is compliance, however it was respelled or spaced
+- under a name the deterministic check passes: the notice is retracted and
+  closed. That is compliance, however the name was respelled or spaced
   (so "Dumb Shithead" or "DumbShitHead" for "dumbshithead" counts,
   and neither spelling gets a notice of its own; the model's ordinary nudge
-  still applies to them). Another flagged name is a name no model has judged
-  and the notice never named, so it goes back to the ordinary path, which can
-  post a notice for it;
+  still applies to them);
+- under another name the check flags: the models judge the message. If it meets
+  every condition above for a notice, the standing notice carries over to the
+  new name and keeps its clock, since it said that another unsuitable name does
+  not help; the rules below then apply to the new name. Otherwise nothing
+  changes, and a member who took a flagged but acceptable name ("Hitler Sucks")
+  sees the old notice until it expires;
 - under the warned name, written at least a minute after the notice was posted
   and before the 10-minute wait is over: the member had it in front of them,
   and that is recorded as `seen`. A message within the first minute is not
@@ -359,10 +366,10 @@ binary never opens.
 
 Known ways the notice does not reach removal, all of them failing toward not
 removing anyone: the model answering `allow` for the name; deleting the
-noticed message, or changing the name in any way (each closes the notice, and
-the next finding starts over, so a member alternating between two flagged
-names is never removed, and each change can take the room's one-per-minute
-notice slot); a member who stays away, or posts only rarely; a
+noticed message, or changing to a name the check passes (each closes the
+notice, and the next finding starts over); a different unsuitable name on every
+post, since removal needs a second post under the same one; a member who stays
+away, or posts only rarely; a
 refused or failed removal (the notice is already closed by then, so the cycle
 restarts); a renewal refused the room-wide slot (the notice is dropped).
 

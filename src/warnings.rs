@@ -392,7 +392,7 @@ pub fn impersonation_warning(grace_seconds: u64) -> &'static str {
 /// The consequence is tied to the member's next message rather than a clock, so
 /// a member who never returns is never removed. The wait it states is
 /// `runtime::NAME_NOTICE_WAIT`, pinned by a test. It never quotes the name.
-pub const UNSUITABLE_NAME_NOTICE: &str = "Your nickname reads as an expletive or a sexual term, and it appears on everything you post. Please change it: if you post again under this nickname after 10 minutes, you will be permanently removed from the room.";
+pub const UNSUITABLE_NAME_NOTICE: &str = "Your nickname reads as an expletive, a sexual term or a Nazi reference, and it appears on everything you post. Please change it to a suitable one: if you post again under this nickname, or another unsuitable one, after 10 minutes, you will be permanently removed from the room.";
 
 /// Body of the reaction notice, appended after the offender's `@` mention.
 ///

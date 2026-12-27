@@ -288,11 +288,12 @@ itself; ambiguous names remain log-only.
 
 When both model passes find that the author's own nickname is the problem
 (`about_nickname`), in `nsfw` or `hostility`, and a deterministic check finds
-the name is an expletive or sexual term, the moderator posts a fixed notice
+the name is an expletive, sexual term or Nazi reference, the moderator posts a fixed notice
 instead of the category nudge. If the member posts under that name between one
 and ten minutes after the notice (showing they had it in front of them) and
-again ten minutes or more after it, they are removed; any change of name closes
-the notice, and a member never seen is told once more rather than removed. See
+again ten minutes or more after it, they are removed. A suitable name closes the
+notice, another unsuitable one does not, and a member never seen is told once
+more rather than removed. See
 `docs/THREAT_MODEL.md`, "Name notices".
 
 The moderator's nudges and warnings are retracted when the message they answer

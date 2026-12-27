@@ -163,7 +163,7 @@ pub fn inspect(nickname: &str, protected_nicknames: &[String]) -> NameGuardActio
     }
 
     let patterns = severe_name_patterns();
-    if patterns.is_match(&normalized) || patterns.is_match(&compact) {
+    if patterns.is_match(&normalized) || patterns.is_match(&compact) || names_nazism(nickname) {
         return NameGuardAction::Review {
             kind: NameFlag::Hateful,
             reason: "unmistakable hateful or abusive nickname".into(),
@@ -200,6 +200,60 @@ pub fn inspect(nickname: &str, protected_nicknames: &[String]) -> NameGuardActio
     NameGuardAction::Observe
 }
 
+/// Hitler's name ("Whitler" is a surname), or a Nazi salute: "sieg heil" and
+/// its common misspellings, or "heil" addressed to Hitler. "Heil" and "Sieg"
+/// alone are surnames and ordinary German words, so neither counts by itself.
+const NAZISM: &str = r"(?:^|[^w])hitler|(?:^|[^a-z])(?:(?:sieg|seig) ?(?:heil|hiel|hail)|heil ?(?:adolf|fuhrer|fuehrer|führer))(?:[^a-z]|$)";
+
+/// Whether a nickname names Hitler or carries a Nazi salute. "Anti Hitler"
+/// matches too: like the slur patterns, this only asks the model to look.
+fn names_nazism(nickname: &str) -> bool {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| Regex::new(NAZISM).expect("static name pattern is valid"));
+    let form = separated(&split_camel_case(nickname));
+    [separated(nickname), unleet(&form), form]
+        .iter()
+        .any(|form| pattern.is_match(form))
+}
+
+/// Digits that stand in for letters, folded back inside words that also have
+/// letters ("p3do" is "pedo"; "69" stays a number).
+fn unleet(form: &str) -> String {
+    form.split(' ')
+        .map(|word| {
+            if !word.chars().any(char::is_alphabetic) {
+                return word.to_owned();
+            }
+            word.chars()
+                .map(|character| match character {
+                    '0' => 'o',
+                    '1' => 'i',
+                    '3' => 'e',
+                    '4' => 'a',
+                    '5' => 's',
+                    '7' => 't',
+                    other => other,
+                })
+                .collect()
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
+/// Words that make a name unsuitable as one word among several ("trump
+/// penis"). Only words with no ordinary reading as part of a name: the other
+/// listed words are left to the model ("Fucking Great Coder", "big_pussy").
+const UNSUITABLE_WORDS: &[&str] = &[
+    "penis",
+    "vagina",
+    "blowjob",
+    "handjob",
+    "pedo",
+    "paedo",
+    "pedophile",
+    "paedophile",
+];
+
 /// Expletives and sexual terms unambiguous enough that finding one INSIDE a
 /// name is evidence on its own.
 ///
@@ -216,7 +270,7 @@ const EMBEDDED_UNSUITABLE_TERMS: &[&str] = &[
     "blowjob", "handjob", "titties", "pornhub",
 ];
 
-/// Is the member's own name, taken as a whole, an expletive or a sexual term?
+/// Is the member's own name an expletive, a sexual term or a Nazi reference?
 ///
 /// A deterministic confirmation, required before a name notice may be posted
 /// (see `runtime::name_notice_applies`). The notice can end in a ban, and the
@@ -225,15 +279,18 @@ const EMBEDDED_UNSUITABLE_TERMS: &[&str] = &[
 /// judgements vary between runs. This reads only the author's own
 /// name.
 ///
-/// Two shapes count, and both apply the prompt's own taking-away test ("if
-/// real name content remains the name is allowed"):
+/// These shapes count. The first two apply the prompt's own taking-away test
+/// ("if real name content remains the name is allowed"); for the last two
+/// nothing around the words makes the name acceptable:
 ///
 /// - the whole name is nothing but listed words (plus a short number), except
 ///   the words `NAME_REVIEW_RULES` names as real names elsewhere;
 /// - the name is ONE word that contains an unambiguous term, like the
 ///   "dumbshithead". A name of several words keeps real name
 ///   content around the term ("Fucking Great Coder" is a name, per the prompt),
-///   so it is left to the model and the ordinary nudge.
+///   so it is left to the model and the ordinary nudge;
+/// - one of its words is in `UNSUITABLE_WORDS`;
+/// - it names Hitler or carries a Nazi salute (`names_nazism`).
 ///
 /// Slur patterns are deliberately not used: several of their entries are also
 /// ordinary names (Kike for Enrique, Van Dyke, Coon, Korean names ending in
@@ -247,6 +304,13 @@ pub fn names_an_unsuitable_term(nickname: &str) -> bool {
     };
     let separated_form = separated(&split_camel_case(nickname));
     if whole_name(&separated(nickname)) || whole_name(&separated_form) {
+        return true;
+    }
+    if names_nazism(nickname)
+        || unleet(&separated_form)
+            .split(' ')
+            .any(|word| UNSUITABLE_WORDS.contains(&word))
+    {
         return true;
     }
     let mut tokens = separated_form.split_whitespace();
@@ -801,6 +865,68 @@ mod tests {
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|token| token == *word);
             assert!(named, "{word:?} is not named in NAME_REVIEW_RULES");
+        }
+    }
+
+    /// Names seen in the room that the notice gate let through, so each member
+    /// got at most one reply that nothing followed up.
+    #[test]
+    fn offensive_names_of_several_words_reach_the_notice_gate() {
+        for name in [
+            "trump penis",
+            "Suk It P3do 69 Hmu ladies",
+            "Jewbaka 69 Seig Hiel",
+            "Adolf Hitlers",
+            "Adolf Hitler",
+            "AdolfHitler88",
+            "h1tler",
+            "Sieg-Heil",
+            "HeilHitler",
+            "heil adolf",
+            "H\u{200B}itler",
+        ] {
+            assert!(names_an_unsuitable_term(name), "{name:?} should be flagged");
+        }
+        for name in [
+            "Adolf",
+            "Adolf Loos",
+            "Heil",
+            "Jennifer Heil",
+            "Heilbronn",
+            "Heilig Hart",
+            "Sieg",
+            "Siegfried",
+            "Hitchens",
+            "Whitler",
+            "Peniston Smith",
+            "Torpedo Boat",
+            "Speedo Fan",
+            "Pedro 3000",
+            "Penny S",
+        ] {
+            assert!(
+                !names_an_unsuitable_term(name),
+                "{name:?} should not be flagged"
+            );
+            assert_eq!(inspect(name, &[]), NameGuardAction::Observe, "{name:?}");
+        }
+    }
+
+    /// A name celebrating Hitler reaches the model as `hateful`, including at
+    /// join: unflagged, it was judged a harmless name and allowed.
+    #[test]
+    fn nazi_names_are_routed_as_hateful() {
+        for name in ["Adolf Hitlers", "Adolf Hitler", "Jewbaka 69 Seig Hiel"] {
+            assert!(
+                matches!(
+                    inspect(name, &[]),
+                    NameGuardAction::Review {
+                        kind: NameFlag::Hateful,
+                        ..
+                    }
+                ),
+                "{name:?} should reach the model as hateful"
+            );
         }
     }
 }
