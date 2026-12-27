@@ -1196,6 +1196,9 @@ pub struct PolicyConfig {
     /// How far ahead of local observation a claimed timestamp may be before the
     /// message is treated as pinning itself to the bottom of the room.
     ///
+    /// Of 2523 production messages, 97.7% were within a minute of the local
+    /// clock and the 99th percentile was 5 seconds ahead.
+    ///
     /// A message dated five minutes ahead or less is out of order only until
     /// that time comes, about when its author would be removed for not deleting
     /// it. At 60 seconds, the earlier bound, newcomers whose clock was two

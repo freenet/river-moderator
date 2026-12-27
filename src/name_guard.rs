@@ -241,7 +241,7 @@ fn unleet(form: &str) -> String {
 }
 
 /// Words that make a name unsuitable as one word among several ("trump
-/// penis"). Only words with no ordinary reading as part of a name: the other
+/// penis"). Only words with hardly any ordinary reading in a name: the other
 /// listed words are left to the model ("Fucking Great Coder", "big_pussy").
 const UNSUITABLE_WORDS: &[&str] = &[
     "penis",
@@ -883,6 +883,9 @@ mod tests {
             "Sieg-Heil",
             "HeilHitler",
             "heil adolf",
+            "Sieg Hail",
+            "Heil Fuehrer",
+            "Heil F\u{fc}hrer",
             "H\u{200B}itler",
         ] {
             assert!(names_an_unsuitable_term(name), "{name:?} should be flagged");

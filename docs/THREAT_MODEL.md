@@ -320,7 +320,10 @@ renders as text never counts):
 - under another name the check flags: the models judge the message. If it meets
   every condition above for a notice, the standing notice carries over to the
   new name and keeps its clock, since it said that another unsuitable name does
-  not help; the rules below then apply to the new name. Otherwise nothing
+  not help; the rules below then apply to the new name. A name taken only after
+  the 10 minutes counts as not yet `seen`, so the member is told once more
+  before any removal. This message may be an edit or a join notice, since only a
+  later post can remove anyone. Otherwise nothing
   changes, and a member who took a flagged but acceptable name ("Hitler Sucks")
   sees the old notice until it expires;
 - under the warned name, written at least a minute after the notice was posted

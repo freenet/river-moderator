@@ -7626,8 +7626,15 @@ async fn begin_name_notice(
                 message.first_observed_at > posted_at && message.author_claimed_at > posted_at
             });
             if existing.sent && written_after && name != existing.warned_name {
+                // Taken after the wait, the new name would be removed on the
+                // very next post. Unseen, the member is told once more first.
+                let in_time = existing.posted_at.is_some_and(|posted_at| {
+                    message.first_observed_at - posted_at
+                        < Duration::from_std(NAME_NOTICE_WAIT).expect("constant fits")
+                });
                 state.update_name_notice(&NameNotice {
                     warned_name: name,
+                    seen: existing.seen && in_time,
                     decision_id: decision_id.to_owned(),
                     category: Some(category),
                     ..existing
@@ -18068,6 +18075,27 @@ esac
             live.say("Suk It P3do 69 Hmu ladies", "still here", 700)
                 .await;
             assert_eq!(live.bans(), 1);
+        }
+
+        /// A member not yet seen, or one who takes the second name only after
+        /// the wait, is told once more before removal.
+        #[tokio::test]
+        async fn a_late_or_unseen_carry_over_renews_the_notice_first() {
+            for seen_first in [false, true] {
+                let live = Live::scripted(&[(TROLL, true)], &["nudge:nsfw:name"; 12]).await;
+                live.say("trump penis", "hii :3", 0).await;
+                if seen_first {
+                    live.say("trump penis", "why", 120).await;
+                }
+                assert_eq!(live.notice().unwrap().seen, seen_first);
+                live.say("Adolf Hitler", "hi!", 700).await;
+                let carried = live.notice().unwrap();
+                assert_eq!(carried.warned_name, comparable("Adolf Hitler"));
+                assert!(!carried.seen);
+                assert_eq!(carried.renewals, 0);
+                live.say("Adolf Hitler", "hello", 720).await;
+                assert_eq!(live.bans(), 0);
+            }
         }
 
         /// Noticed for "trump penis", answered "ok ban me" and kept posting
