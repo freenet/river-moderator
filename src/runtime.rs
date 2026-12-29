@@ -2253,7 +2253,8 @@ async fn process_message(
     // MODERATOR REDIRECTED ROOM" -- including for a message about another subject that had
     // nothing to do with the original subject. One nudge poisoned every
     // subsequent message from that member, escalating nudge -> warn -> ban. Only
-    // the 24h per-member cooldown stopped it becoming a ban.
+    // the 24h per-member cooldown stopped it becoming a ban, and that no longer
+    // holds a warning back after a nudge, so this filter is the safeguard.
     //
     // Service identities are the automated ones (`service_member_ids`), and
     // their messages are already refused as classification TRIGGERS a few lines
@@ -8251,9 +8252,9 @@ const OFF_TOPIC_INVITE_PAUSE_MINUTES: i64 = 60;
 /// action is claimed and `invited_at` only after the invitation, which can
 /// take a few minutes: at 24 hours a reply landing just past the cooldown
 /// would find the old invitation a little under the floor and refer back to
-/// it. So in practice every off-topic reply that reaches a member carries a
-/// freshly sent invitation; the floor only stops a short configured cooldown
-/// from turning into a card per tangent.
+/// it. The replies the cooldown does not space out (a warning after a nudge,
+/// or after a warning cleared as unseen) refer back to the invitation the
+/// member already has, rather than sending a card per tangent.
 const OFF_TOPIC_REINVITE_HOURS: i64 = 20;
 
 /// How long to wait before retrying an invitation refused because the inviting
@@ -8629,7 +8630,7 @@ async fn warning_loop(config: Arc<Config>, state: Arc<ModerationState>) {
 /// takes time to reach the member's client, and a follow-up typed before it
 /// arrived is not defiance of it. Other categories keep no grace, since their
 /// offences are judged on the message itself and a grace would hand a member
-/// minutes in which a repeat earns only a warning the cooldown swallows.
+/// minutes in which a repeat earns only a warning the live one holds back.
 ///
 /// A message replayed by a reconnect carries the replay time, so one written
 /// before the warning but replayed more than the grace later reads as written
@@ -13913,6 +13914,79 @@ esac
                 before,
                 "a second tangent sends nothing new"
             );
+        }
+
+        /// The whole path, through the real queue loop: a member is nudged, a
+        /// second nudge is waiting, and a warning verdict still reaches the
+        /// room and is recorded, so their next message is judged with it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_warning_after_a_nudge_is_posted_and_shown_to_the_model() {
+            let mut rig = rig(Vec::new());
+            rig.config.policy.global_action_interval_seconds = 0;
+            rig.config.service.activation_at = None;
+            let Rig {
+                _dir,
+                control,
+                config,
+                state,
+                ..
+            } = rig;
+            let (config, state) = (Arc::new(config), Arc::new(state));
+            let post = |id: &str| VerifiedMessage {
+                message_id: id.into(),
+                room_owner: OWNER.into(),
+                author_id: MEMBER.into(),
+                first_observed_at: Utc::now(),
+                ..message("an insult")
+            };
+            let judge = |id: &str, action: Action| {
+                let message = post(id);
+                state.record_message(message.clone(), 100, 4096).unwrap();
+                schedule_warning_if_eligible(
+                    &config,
+                    &state,
+                    &message,
+                    id,
+                    Category::Hostility,
+                    action,
+                    false,
+                )
+                .unwrap();
+            };
+            let replied_to = |id: &str| {
+                std::fs::read_to_string(control.join("calls.log"))
+                    .unwrap_or_default()
+                    .lines()
+                    .any(|call| call.contains("message reply") && call.contains(id))
+            };
+            let warning = |target: &VerifiedMessage| {
+                state
+                    .latest_active_warning(OWNER, MEMBER, Utc::now(), |warning| {
+                        warning_bears_on(warning, target)
+                    })
+                    .unwrap()
+            };
+            let queue = tokio::spawn(warning_loop(config.clone(), state.clone()));
+            let settle = |done: &dyn Fn() -> bool| {
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !done() && std::time::Instant::now() < until {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            };
+
+            judge("first-post", Action::Nudge);
+            tokio::task::block_in_place(|| settle(&|| replied_to("first-post")));
+            assert!(replied_to("first-post"), "the nudge is posted");
+            assert_eq!(warning(&post("probe")), None, "a nudge records nothing");
+
+            judge("second-post", Action::Nudge);
+            judge("third-post", Action::Warn);
+            tokio::task::block_in_place(|| settle(&|| warning(&post("probe")).is_some()));
+            queue.abort();
+            let shown = warning(&post("fourth-post")).expect("the warning is recorded and shown");
+            assert_eq!(shown.triggering_message_id, "third-post");
+            assert!(replied_to("third-post"), "the warning is posted");
+            assert!(!replied_to("second-post"), "the second nudge still waits");
         }
 
         /// A severe-ban decision against `member`, triggered by a message of

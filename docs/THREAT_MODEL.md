@@ -94,9 +94,9 @@ rather than harm -- and the judgement is the model's.
 
 Since the off-topic rule change the off_topic paragraph also says what
 persistence deserves: a clear tangent a warning, and carrying on after an
-off_topic warning a ban. The first rung is a warning, not a nudge, because the
-per-member cooldown drops any reply within a day of a nudge, so a nudge would
-be the only reply a member ever got. That makes an off_topic ban an expected
+off_topic warning a ban. The first rung is a warning, not a nudge, because a
+nudge is recorded nowhere, so carrying on after one is not carrying on after a
+warning. That makes an off_topic ban an expected
 outcome rather than a rare one, which is why the off-topic warning text states
 the consequence. Code keeps the "after a warning" condition honest:
 
@@ -115,8 +115,17 @@ the consequence. Code keeps the "after a warning" condition honest:
 
 Both five-minute rules are off_topic only. No other category has a ban step
 resting on the warning, and for hostility they would be a regression: a grace
-would let a repeat insult earn only a warning the cooldown swallows, and
+would let a repeat insult earn only a warning the live one holds back, and
 clearing on deletion would let a member insult, delete and repeat.
+
+`member_action_cooldown_hours` holds back a nudge after any reply to the member,
+but a warning only after an earlier warning that is still in force, so whenever
+the cooldown withholds a warning there is one on record. A nudge does not hold
+back a warning, waiting in the queue or already sent: it once did, for a day,
+and a member who drew seven warning verdicts got none of them, had none
+recorded, and so could not reach the ban step. Nor does a warning that was
+claimed but never posted. Warnings are still at most one per
+`global_action_interval_seconds` across the room.
 
 Standing is decided by full verifying key, and the two directions fail
 differently.
@@ -210,20 +219,26 @@ Residuals in the lenient direction:
 - the payload carries one warning, the newest that bears on the message, so a
   newer warning of another category would hide an off_topic one. Unreachable
   while `member_action_cooldown_hours` is at least `warning_window_hours` (both
-  24 live), since no second warning can be sent while the first is live,
-  except in the seconds a send takes: the cooldown is stamped when the reply is
-  claimed and the warning when the send returns;
+  24 live), since no second warning is sent while the first is live;
+- the converse of that: a member under a live warning for one thing gets no
+  warning for another until it expires, so carrying on off topic under a
+  hostility warning never becomes carrying on after an off_topic one. The model
+  is shown the live warning and can still ban on it;
 - deleting an off_topic post within five minutes of its warning clears the
-  warning even if the member did see it; their next off-topic post earns a
-  warning the cooldown swallows, so about a day of off-topic leniency per
-  prompt deletion. The opposite error, banning someone who never saw the
-  warning, is the one this avoids;
+  warning even if the member did see it, so their next off-topic post earns a
+  fresh warning rather than a ban. A member who keeps doing this draws a public
+  reply each time, taken down with the post, at most one per
+  `global_action_interval_seconds`. The opposite error, banning someone who
+  never saw the warning, is the one this avoids;
+- each message gets at most one queued reply, so a message that was nudged and
+  then edited into something worse is judged again but not warned about. A ban
+  still goes through;
 - edits keep a message's original observation time, so a message posted
   before a warning and edited into off-topic content after it is judged
   without the warning. Using the edit time instead would judge a typo fix to an
   old post against a warning it predates;
-- a warning the cooldown or stale-drop swallows is never recorded, so the
-  model is not shown it;
+- a warning held back by a live one, or dropped as stale, is never recorded, so
+  the model is not shown it, only the live one if there is one;
 - established members are rarely screened at all.
 
 The ladder is still prompt text: nothing in code requires a warning before a
@@ -563,9 +578,9 @@ message re-adds it. An invitation is only acceptable while its inviter is
 still a member, so an invitation confirmed more than 20 hours ago is replaced
 by a fresh one (with a fresh heads-up) rather than referred back to. The floor
 sits below the 24-hour member cooldown because the cooldown is stamped when
-the action is claimed and the invitation time only after it is sent; with that
-cooldown every off-topic reply a member actually receives carries a freshly
-sent invitation.
+the action is claimed and the invitation time only after it is sent. A warning
+that follows a nudge within the day refers back to the invitation sent with the
+nudge.
 
 Failures are told apart by what riverctl prints, because a non-zero exit can
 also come AFTER the DM was submitted (the node reporting a forwarding error

@@ -257,9 +257,10 @@ daemon is stopped; the database intentionally permits only one process to hold
 its lock.
 
 Warning mode adds a grace period for human moderator intervention, persists a
-global public-action interval and per-member cooldown across restarts, drops
-stale queued actions, and rechecks the classified message immediately before
-posting. Edited, deleted, missing, or author-mismatched messages are suppressed.
+global public-action interval and per-member cooldown across restarts (a nudge
+never holds back a later warning), drops stale queued actions, and rechecks the
+classified message immediately before posting. Edited, deleted, missing, or
+author-mismatched messages are suppressed.
 Model output cannot choose reply text, command arguments, or targets.
 
 Enforcement mode carries out the action the model chose, nudge, warning or ban,

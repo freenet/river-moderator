@@ -124,6 +124,8 @@ concurrency = 4
 warning_window_hours = 24
 low_severity_grace_seconds = 60
 global_action_interval_seconds = 300
+# After any reply to a member, how long before another nudge. A warning waits
+# only for an earlier warning still in force, never for a nudge.
 member_action_cooldown_hours = 24
 max_pending_action_age_seconds = 300
 max_ban_descendants = 0
