@@ -2074,7 +2074,7 @@ async fn run_passes(
         let taken = std::mem::take(&mut *pending.lock().unwrap_or_else(|e| e.into_inner()));
         // The roster task is gone and nothing new came: stop. What is still
         // only scheduled (a retry, a follow-up) ends with the process.
-        if !open && !(taken.retract || taken.reban || taken.sweep) {
+        if !(open || taken.retract || taken.reban || taken.sweep) {
             return;
         }
         if let Some(roster) = taken.roster {
