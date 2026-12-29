@@ -121,8 +121,9 @@ clearing on deletion would let a member insult, delete and repeat.
 `member_action_cooldown_hours` holds back a nudge after any reply to the member,
 but a warning only after an earlier warning that is still in force, so whenever
 the cooldown withholds a warning there is one on record. A nudge already sent
-does not hold back a warning, and one still queued is dropped when a warning for
-the same member is queued. Nudges once held warnings for a day, and a member who
+does not hold back a warning, and none waits beside one: a queued nudge is
+dropped when a warning for the same member is queued, and a nudge is refused
+while a warning waits. Nudges once held warnings for a day, and a member who
 drew seven warning verdicts got none of them, had none recorded, and so could
 not reach the ban step. Nor does a warning that was claimed but never posted
 hold back the next. Replies of either kind are still at most one per

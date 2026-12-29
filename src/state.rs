@@ -3092,19 +3092,20 @@ impl ModerationState {
             {
                 continue;
             }
-            // A waiting nudge gives way to a warning, whatever either is for. It
-            // must not turn the warning away, nor go out first and take the
-            // room-wide slot, which can keep the warning waiting until it is
-            // stale. Once the warning is claimed the cooldown holds the nudge
-            // anyway.
-            if existing.action == LowSeverityAction::Nudge
-                && pending.action == LowSeverityAction::FormalWarning
-            {
-                superseded.push((existing_key.value().to_owned(), existing.decision_id));
-                continue;
-            }
-            if warning_group(existing.category) == warning_group(pending.category) {
-                return Ok(false);
+            // A nudge never waits beside a warning, whichever came first and
+            // whatever either is for. It must not turn the warning away, nor go
+            // out first and take the room-wide slot, which can keep the warning
+            // waiting until it is stale. Once the warning is claimed the cooldown
+            // would hold the nudge anyway.
+            match (existing.action, pending.action) {
+                (LowSeverityAction::Nudge, LowSeverityAction::FormalWarning) => {
+                    superseded.push((existing_key.value().to_owned(), existing.decision_id));
+                }
+                (LowSeverityAction::FormalWarning, LowSeverityAction::Nudge) => return Ok(false),
+                _ if warning_group(existing.category) == warning_group(pending.category) => {
+                    return Ok(false)
+                }
+                _ => {}
             }
         }
         if unreadable > 0 {
@@ -3123,8 +3124,13 @@ impl ModerationState {
         }
         // Removed rather than marked with an outcome of its own: an older binary
         // could not read a new `LowSeverityOutcome` after a rollback.
-        for (nudge_key, decision_id) in superseded {
+        for (nudge_key, _) in &superseded {
             table.remove(nudge_key.as_str())?;
+        }
+        table.insert(key.as_str(), encoded.as_slice())?;
+        drop(table);
+        write.commit()?;
+        for (_, decision_id) in &superseded {
             tracing::info!(
                 decision_id = %decision_id,
                 member_id = %pending.target_member_id,
@@ -3132,9 +3138,6 @@ impl ModerationState {
                 "queued nudge dropped unposted: the member is now due a warning"
             );
         }
-        table.insert(key.as_str(), encoded.as_slice())?;
-        drop(table);
-        write.commit()?;
         Ok(true)
     }
 
@@ -7652,6 +7655,69 @@ mod reply_cooldown_tests {
                 "{category:?}: only this member's nudge in this room is dropped"
             );
         }
+    }
+
+    /// Messages are judged concurrently, so an older message's nudge can be
+    /// queued after a newer one's warning, and would be due before it.
+    #[test]
+    fn a_nudge_is_not_queued_beside_a_waiting_warning() {
+        for category in [Category::Hostility, Category::OffTopic] {
+            let (_dir, state) = open();
+            let nudge = |id: &str| PendingLowSeverity {
+                category,
+                ..reply(id, LowSeverityAction::Nudge, 0)
+            };
+            assert!(queue(
+                &state,
+                "warned",
+                LowSeverityAction::FormalWarning,
+                20
+            ));
+            assert!(
+                !state.schedule_low_severity(&nudge("older")).unwrap(),
+                "{category:?}"
+            );
+            let other = PendingLowSeverity {
+                target_member_id: "member2".into(),
+                ..nudge("other-member")
+            };
+            assert!(state.schedule_low_severity(&other).unwrap());
+        }
+    }
+
+    /// Only a nudge still waiting is dropped. One already posted stays on
+    /// record, so it can be taken down if its message is deleted.
+    #[test]
+    fn a_posted_nudge_stays_on_record_when_a_warning_is_queued() {
+        let (_dir, state) = open();
+        assert!(queue(&state, "nudged", LowSeverityAction::Nudge, 0));
+        assert_eq!(claim(&state, 0).as_deref(), Some("nudged"));
+        state
+            .record_low_severity_reply(&reply("nudged", LowSeverityAction::Nudge, 0), "posted")
+            .unwrap();
+        assert!(queue(
+            &state,
+            "warned",
+            LowSeverityAction::FormalWarning,
+            30
+        ));
+        assert_eq!(
+            state
+                .take_low_severity_reply("room", "nudged", "member", at(40))
+                .unwrap()
+                .as_deref(),
+            Some("posted")
+        );
+    }
+
+    /// After the clock steps back, a warning can be dated ahead of now. The
+    /// model is not shown it, so it holds nothing.
+    #[test]
+    fn a_warning_dated_in_the_future_holds_nothing() {
+        let (_dir, state) = open();
+        warned(&state, "room", "member", Category::Hostility, 500);
+        assert!(queue(&state, "next", LowSeverityAction::FormalWarning, 100));
+        assert_eq!(claim(&state, 100).as_deref(), Some("next"));
     }
 
     /// A warning in force holds the next one, whatever either is for: the model
