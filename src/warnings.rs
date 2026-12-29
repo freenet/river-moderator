@@ -61,8 +61,8 @@ pub fn topic_nudge() -> &'static str {
 /// An earlier draft used the bare question for
 /// both: the member was never told a strike existed, and answering the
 /// question was itself the next off-topic post. The first rung is a warning
-/// rather than a nudge because the per-member cooldown drops any reply within
-/// a day of a nudge, so a nudge-then-warning ladder never reaches its warning.
+/// rather than a nudge because a nudge is recorded nowhere, so carrying on
+/// after one is not carrying on after a warning.
 pub fn topic_warning() -> &'static str {
     &topic_texts().warning
 }

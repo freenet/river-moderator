@@ -124,8 +124,12 @@ concurrency = 4
 warning_window_hours = 24
 low_severity_grace_seconds = 60
 global_action_interval_seconds = 300
+# After any reply to a member, how long before another nudge. A warning is held
+# only by an earlier warning still in force, not by a nudge.
 member_action_cooldown_hours = 24
-max_pending_action_age_seconds = 300
+# A queued reply older than this is dropped unposted. Keep it several times
+# global_action_interval_seconds, or one reply in the room can cost the next.
+max_pending_action_age_seconds = 900
 max_ban_descendants = 0
 ban_global_interval_seconds = 60
 bans_per_hour = 5
