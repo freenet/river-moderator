@@ -120,12 +120,15 @@ clearing on deletion would let a member insult, delete and repeat.
 
 `member_action_cooldown_hours` holds back a nudge after any reply to the member,
 but a warning only after an earlier warning that is still in force, so whenever
-the cooldown withholds a warning there is one on record. A nudge does not hold
-back a warning, waiting in the queue or already sent: it once did, for a day,
-and a member who drew seven warning verdicts got none of them, had none
-recorded, and so could not reach the ban step. Nor does a warning that was
-claimed but never posted. Warnings are still at most one per
-`global_action_interval_seconds` across the room.
+the cooldown withholds a warning there is one on record. A nudge already sent
+does not hold back a warning, and one still queued is dropped when a warning for
+the same member is queued. Nudges once held warnings for a day, and a member who
+drew seven warning verdicts got none of them, had none recorded, and so could
+not reach the ban step. Nor does a warning that was claimed but never posted
+hold back the next. Replies of either kind are still at most one per
+`global_action_interval_seconds` across the room, so
+`max_pending_action_age_seconds` should be several times that: a reply that waits
+longer is dropped.
 
 Standing is decided by full verifying key, and the two directions fail
 differently.
@@ -239,6 +242,10 @@ Residuals in the lenient direction:
   old post against a warning it predates;
 - a warning held back by a live one, or dropped as stale, is never recorded, so
   the model is not shown it, only the live one if there is one;
+- a warning that reached the room but was reported as failed, or whose process
+  died before recording it, is not recorded either. The member's next offence
+  can draw another public warning rather than a ban, at most one per
+  `global_action_interval_seconds` while the fault lasts;
 - established members are rarely screened at all.
 
 The ladder is still prompt text: nothing in code requires a warning before a
@@ -577,10 +584,10 @@ scrolled out, a pruned identity cannot mint an invitation, and sending a
 message re-adds it. An invitation is only acceptable while its inviter is
 still a member, so an invitation confirmed more than 20 hours ago is replaced
 by a fresh one (with a fresh heads-up) rather than referred back to. The floor
-sits below the 24-hour member cooldown because the cooldown is stamped when
-the action is claimed and the invitation time only after it is sent. A warning
-that follows a nudge within the day refers back to the invitation sent with the
-nudge.
+sits below the 24-hour member cooldown because a nudge's cooldown runs from when
+the last reply was claimed, and the invitation time is stamped only after it is
+sent. A warning soon after a nudge refers back to the invitation sent with the
+nudge, if that one was confirmed and is under the floor.
 
 Failures are told apart by what riverctl prints, because a non-zero exit can
 also come AFTER the DM was submitted (the node reporting a forwarding error

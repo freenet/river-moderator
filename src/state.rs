@@ -3054,8 +3054,9 @@ impl ModerationState {
             return Ok(false);
         }
         let mut unreadable = 0usize;
+        let mut superseded = Vec::new();
         for entry in table.iter()? {
-            let (_, value) = entry?;
+            let (existing_key, value) = entry?;
             // Skipped for the same reason as the scan in `claim_due_low_severity`,
             // but NOT with the same consequence, and the difference matters.
             //
@@ -3084,17 +3085,25 @@ impl ModerationState {
                 unreadable += 1;
                 continue;
             };
-            // A nudge can wait out the member cooldown here until it goes stale,
-            // and must not turn warnings away while it does.
-            let nudge_before_warning = existing.action == LowSeverityAction::Nudge
-                && pending.action == LowSeverityAction::FormalWarning;
-            if existing.room_owner == pending.room_owner
-                && existing.target_member_id == pending.target_member_id
-                && warning_group(existing.category) == warning_group(pending.category)
-                && existing.cancelled_by_member_id.is_none()
-                && existing.completed_at.is_none()
-                && !nudge_before_warning
+            if existing.room_owner != pending.room_owner
+                || existing.target_member_id != pending.target_member_id
+                || existing.cancelled_by_member_id.is_some()
+                || existing.completed_at.is_some()
             {
+                continue;
+            }
+            // A waiting nudge gives way to a warning, whatever either is for. It
+            // must not turn the warning away, nor go out first and take the
+            // room-wide slot, which can keep the warning waiting until it is
+            // stale. Once the warning is claimed the cooldown holds the nudge
+            // anyway.
+            if existing.action == LowSeverityAction::Nudge
+                && pending.action == LowSeverityAction::FormalWarning
+            {
+                superseded.push((existing_key.value().to_owned(), existing.decision_id));
+                continue;
+            }
+            if warning_group(existing.category) == warning_group(pending.category) {
                 return Ok(false);
             }
         }
@@ -3110,6 +3119,17 @@ impl ModerationState {
                 unreadable,
                 member_id = %pending.target_member_id,
                 "scheduling while some pending records are unreadable; the per-member dedup could not see them"
+            );
+        }
+        // Removed rather than marked with an outcome of its own: an older binary
+        // could not read a new `LowSeverityOutcome` after a rollback.
+        for (nudge_key, decision_id) in superseded {
+            table.remove(nudge_key.as_str())?;
+            tracing::info!(
+                decision_id = %decision_id,
+                member_id = %pending.target_member_id,
+                warning_decision_id = %pending.decision_id,
+                "queued nudge dropped unposted: the member is now due a warning"
             );
         }
         table.insert(key.as_str(), encoded.as_slice())?;
@@ -3808,7 +3828,11 @@ fn live_warning_since(
             break;
         }
         match serde_json::from_slice::<WarningRecord>(value.value()) {
-            Ok(warning) if warning.warned_at > since && warning.expires_at >= now => {
+            Ok(warning)
+                if warning.warned_at > since
+                    && warning.warned_at <= now
+                    && warning.expires_at >= now =>
+            {
                 return Ok(true)
             }
             Ok(_) => {}
@@ -7456,28 +7480,32 @@ mod reply_cooldown_tests {
         (dir, state)
     }
 
+    fn reply(id: &str, action: LowSeverityAction, seconds: i64) -> PendingLowSeverity {
+        PendingLowSeverity {
+            policy_version: POLICY.into(),
+            decision_id: format!("decision-{id}"),
+            room_owner: "room".into(),
+            target_message_id: id.into(),
+            target_member_id: "member".into(),
+            classified_content_hash: "hash".into(),
+            classified_nickname: String::new(),
+            display_nickname: String::new(),
+            about_nickname: false,
+            action,
+            category: Category::Hostility,
+            created_at: at(seconds),
+            execute_after: at(seconds),
+            cancelled_by_member_id: None,
+            completed_at: None,
+            outcome: None,
+            reply_message_id: None,
+            reply_retracted_at: None,
+        }
+    }
+
     fn queue(state: &ModerationState, id: &str, action: LowSeverityAction, seconds: i64) -> bool {
         state
-            .schedule_low_severity(&PendingLowSeverity {
-                policy_version: POLICY.into(),
-                decision_id: format!("decision-{id}"),
-                room_owner: "room".into(),
-                target_message_id: id.into(),
-                target_member_id: "member".into(),
-                classified_content_hash: "hash".into(),
-                classified_nickname: String::new(),
-                display_nickname: String::new(),
-                about_nickname: false,
-                action,
-                category: Category::Hostility,
-                created_at: at(seconds),
-                execute_after: at(seconds),
-                cancelled_by_member_id: None,
-                completed_at: None,
-                outcome: None,
-                reply_message_id: None,
-                reply_retracted_at: None,
-            })
+            .schedule_low_severity(&reply(id, action, seconds))
             .unwrap()
     }
 
@@ -7566,6 +7594,64 @@ mod reply_cooldown_tests {
         let (_dir, state) = open();
         assert!(queue(&state, "first", LowSeverityAction::Nudge, 0));
         assert!(!queue(&state, "second", LowSeverityAction::Nudge, 0));
+    }
+
+    /// A member's first nudge, still in its grace period when a warning is
+    /// queued, used to go out first and take the room-wide slot. With a slot as
+    /// long as the queue's age limit, the warning then aged out unposted.
+    #[test]
+    fn a_first_nudge_still_queued_gives_way_to_a_warning() {
+        for category in [Category::Hostility, Category::OffTopic] {
+            let (_dir, state) = open();
+            let in_grace = |id: &str, action, seconds| PendingLowSeverity {
+                execute_after: at(seconds + 60),
+                ..reply(id, action, seconds)
+            };
+            let nudge = PendingLowSeverity {
+                category,
+                ..in_grace("nudged", LowSeverityAction::Nudge, 0)
+            };
+            let others = [
+                PendingLowSeverity {
+                    target_member_id: "member2".into(),
+                    ..in_grace("other-member", LowSeverityAction::Nudge, 200)
+                },
+                PendingLowSeverity {
+                    room_owner: "room2".into(),
+                    ..in_grace("other-room", LowSeverityAction::Nudge, 201)
+                },
+            ];
+            assert!(state.schedule_low_severity(&nudge).unwrap());
+            for other in &others {
+                assert!(state.schedule_low_severity(other).unwrap());
+            }
+            let warning = in_grace("warned", LowSeverityAction::FormalWarning, 20);
+            assert!(state.schedule_low_severity(&warning).unwrap());
+
+            let claimed: Vec<_> = (0..=1000)
+                .filter_map(|seconds| {
+                    state
+                        .claim_due_low_severity(
+                            at(seconds),
+                            POLICY,
+                            Duration::seconds(300),
+                            Duration::hours(24),
+                            Duration::seconds(300),
+                        )
+                        .unwrap()
+                        .map(|claimed| (seconds, claimed.target_message_id))
+                })
+                .collect();
+            assert_eq!(
+                claimed,
+                [
+                    (80, "warned".to_owned()),
+                    (261, "other-room".to_owned()),
+                    (380, "other-member".to_owned()),
+                ],
+                "{category:?}: only this member's nudge in this room is dropped"
+            );
+        }
     }
 
     /// A warning in force holds the next one, whatever either is for: the model

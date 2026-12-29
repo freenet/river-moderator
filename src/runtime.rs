@@ -8248,9 +8248,9 @@ const OFF_TOPIC_INVITE_PAUSE_MINUTES: i64 = 60;
 /// member of the off-topic room, and River prunes it once its last message
 /// there scrolls out, so an old card can be dead. A fresh one comes with a
 /// fresh heads-up, which re-adds the identity. Set well below the 24-hour
-/// production member cooldown, because that cooldown is stamped when the
-/// action is claimed and `invited_at` only after the invitation, which can
-/// take a few minutes: at 24 hours a reply landing just past the cooldown
+/// production member cooldown, because a nudge's cooldown runs from when the
+/// last reply was claimed and `invited_at` only from after the invitation, which
+/// can take a few minutes: at 24 hours a nudge landing just past the cooldown
 /// would find the old invitation a little under the floor and refer back to
 /// it. The replies the cooldown does not space out (a warning after a nudge,
 /// or after a warning cleared as unseen) refer back to the invitation the
@@ -13922,7 +13922,7 @@ esac
         #[tokio::test(flavor = "multi_thread")]
         async fn a_warning_after_a_nudge_is_posted_and_shown_to_the_model() {
             let mut rig = rig(Vec::new());
-            rig.config.policy.global_action_interval_seconds = 0;
+            rig.config.policy.global_action_interval_seconds = 1;
             rig.config.service.activation_at = None;
             let Rig {
                 _dir,
@@ -13986,7 +13986,10 @@ esac
             let shown = warning(&post("fourth-post")).expect("the warning is recorded and shown");
             assert_eq!(shown.triggering_message_id, "third-post");
             assert!(replied_to("third-post"), "the warning is posted");
-            assert!(!replied_to("second-post"), "the second nudge still waits");
+            assert!(
+                !replied_to("second-post"),
+                "the second nudge gave way to it"
+            );
         }
 
         /// A severe-ban decision against `member`, triggered by a message of
