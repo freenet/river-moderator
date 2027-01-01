@@ -69,6 +69,10 @@ pub struct DecisionAuditRecord {
     /// escalation. Absent when nothing of the kind happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_opinion_note: Option<String>,
+    /// Set when the model had been asked about `trigger` before and was asked
+    /// again because this member reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_look_for: Option<String>,
 }
 
 impl DecisionAuditRecord {

@@ -2653,7 +2653,13 @@ async fn process_message(
         },
         payload_limit as usize,
     )?;
-    let classifier_request_id = request_id("classifier", &message);
+    // A report on a message the model was already asked about (a newcomer's is
+    // asked about on arrival) is a second look, one per reporter. It can only
+    // add a CONFIRMED finding: if it fails, what was decided before stands.
+    let second_look_for = (is_report
+        && budgets.has_request(&request_id("classifier", &message, None))?)
+    .then_some(incoming_message.author_id.as_str());
+    let classifier_request_id = request_id("classifier", &message, second_look_for);
     let budget_report = budgets.status_all(Utc::now())?;
     let fallback = NewcomerFallback {
         config: &config,
@@ -2667,6 +2673,7 @@ async fn process_message(
         budget: budget_report,
         name_is_protected_identity: nickname_flag == Some(NameFlag::ProtectedIdentity.wire()),
         first_opinion: None,
+        second_look_for,
     };
     let classifier_call = match metered_classify(
         &config,
@@ -2685,6 +2692,14 @@ async fn process_message(
     .await
     {
         Ok(call) => call,
+        Err(error) if is_duplicate_request(&error) => {
+            tracing::info!(
+                member_id = %message.author_id,
+                is_report,
+                "already asked the model about this; not asking again"
+            );
+            return Ok(());
+        }
         // The newcomer could not be classified (budget spent, or any other
         // failure of the call): not silence, see `NewcomerFallback`.
         Err(error) => {
@@ -2716,7 +2731,7 @@ async fn process_message(
     let mut keep_first_pass = false;
     let mut full_member_ban_reduced = false;
     let (verifier, verifier_latency_ms, verifier_cost_microusd) = if first.action.is_public() {
-        let verifier_request_id = request_id("verifier", &message);
+        let verifier_request_id = request_id("verifier", &message, second_look_for);
         let mut attempt = metered_classify(
             &config,
             &budgets,
@@ -2754,7 +2769,7 @@ async fn process_message(
                 retry_output_tokens = retry_tokens,
                 "second opinion on a severe first pass was unusable; retrying once with a larger output budget"
             );
-            let retry_request_id = request_id("verifier-retry", &message);
+            let retry_request_id = request_id("verifier-retry", &message, second_look_for);
             attempt = metered_classify(
                 &config,
                 &budgets,
@@ -2789,10 +2804,8 @@ async fn process_message(
             // including its audit record -- on a transient provider error,
             // and the second opinion now runs on every public action rather
             // than only on severe bans, so that is a routine occurrence
-            // rather than a rare one. Without a second opinion there is no
-            // confirmed decision for a nudge, so nothing is done; a severe
-            // first pass whose second opinion was UNUSABLE keeps its own
-            // decision instead (see `keep_first_pass`). The record still says
+            // rather than a rare one. The first pass stands instead (see
+            // `keep_first_pass`), except on a second look, and the record says
             // what was seen and why.
             Err(error) => {
                 // The reservation is already released by `metered_classify`.
@@ -2809,10 +2822,11 @@ async fn process_message(
                     }),
                     ..fallback.clone()
                 };
-                if on_model_failure(&with_first_opinion, &error, false)
-                    .await
-                    .recorded
-                {
+                let second_look = second_look_for.is_some();
+                let outcome = on_model_failure(&with_first_opinion, &error, second_look).await;
+                // An unconfirmed second look must not overrule what was decided
+                // when the message arrived, perhaps by this same second opinion.
+                if outcome.recorded || second_look {
                     return Ok(());
                 }
                 // A second-opinion failure never relaxes a decision: every kind
@@ -2852,15 +2866,11 @@ async fn process_message(
     // The second opinion replaces the first. Where there is none, the message
     // was allowed and there is nothing to confirm.
     // The second opinion IS the decision. Where the first model chose to act
-    // and no second opinion could be obtained, nothing happens -- falling back
-    // to `first` would be exactly the single-model public action this design
-    // exists to prevent.
-    //
-    // ONE exception, for a severe first pass (a warning or a ban) whose second
-    // opinion ran but was unusable twice (`keep_first_pass`): there a failure of
-    // the checking step must not decide the outcome in the offender's favour,
-    // so the first pass stands and the record and an alarm say it is
-    // unconfirmed.
+    // and no second opinion could be obtained, the first pass stands
+    // (`keep_first_pass`): a failure of the checking step must not decide the
+    // outcome in the offender's favour. The record, and for a severe first pass
+    // an alarm, say it is unconfirmed. A second look never gets here without a
+    // second opinion (see above).
     let mut decided = match verifier.as_ref() {
         Some(result) => result.decision.clone(),
         None if first.action.is_public() && keep_first_pass => first.clone(),
@@ -2963,10 +2973,11 @@ async fn process_message(
     }
 
     let decision_id = short_hash(&format!(
-        "{}:{}:{}",
+        "{}:{}:{}{}",
         message.room_owner,
         message.message_id,
-        message.content_hash()
+        message.content_hash(),
+        second_look_suffix(second_look_for)
     ));
     if full_member_ban_reduced {
         // The one case a human should hear about: batched, at most one hook
@@ -3008,6 +3019,7 @@ async fn process_message(
         decided_action: decided.action,
         classified_content_hash: message.content_hash(),
         second_opinion_note,
+        second_look_for: second_look_for.map(str::to_owned),
     };
     audits.decisions.append(
         &record,
@@ -3021,19 +3033,18 @@ async fn process_message(
         // and five negative reports in 60s bans them. Whether a report was
         // well-founded is about what the reported message was, not about
         // whether we were permitted to act on it.
-        // `Abuse` is the collapsed category covering what these four used to
-        // name separately (spam, scam, phishing, flooding), so the test is now
-        // a single comparison rather than a list that had to be kept in step
-        // with the enum.
-        let target_is_spam = first.category == Category::Abuse;
+        //
+        // Any finding will do, not only `Abuse`: members call an off-topic
+        // advert or a lewd post "spam" too, and are right to report it.
+        let report_was_right = first.action.is_public();
         let negative_before = state.recent_negative_reports(
             &incoming_message.room_owner,
             &incoming_message.author_id,
             incoming_message.first_observed_at - Duration::seconds(60),
             incoming_message.first_observed_at,
         )?;
-        state.record_report_outcome(&incoming_message, target_is_spam)?;
-        let negative_reports = negative_before + usize::from(!target_is_spam);
+        state.record_report_outcome(&incoming_message, report_was_right)?;
+        let negative_reports = negative_before + usize::from(!report_was_right);
         if negative_reports >= 5 {
             let reporter_key = incoming_message.author_verifying_key.as_deref();
             let reporter_tenure = members.observe(
@@ -4636,12 +4647,19 @@ fn ban_record(
                     .unwrap_or("missing-verifier")
             ),
             prompt_version: format!("{POLICY_VERSION}+{}", crate::room_policy::prompt_hash()),
-            classifier_request_id: request_id("classifier", &decision.trigger),
+            classifier_request_id: request_id(
+                "classifier",
+                &decision.trigger,
+                decision.second_look_for.as_deref(),
+            ),
             classifier: decision.classifier.clone(),
-            verifier_request_id: decision
-                .verifier
-                .as_ref()
-                .map(|_| request_id("verifier", &decision.trigger)),
+            verifier_request_id: decision.verifier.as_ref().map(|_| {
+                request_id(
+                    "verifier",
+                    &decision.trigger,
+                    decision.second_look_for.as_deref(),
+                )
+            }),
             verifier: decision.verifier.clone(),
             reserved_microusd: decision
                 .classifier_cost_microusd
@@ -4719,6 +4737,7 @@ fn report_abuse_decision(
         decided_action: Action::Ban,
         classified_content_hash: message.content_hash(),
         second_opinion_note: None,
+        second_look_for: None,
     }
 }
 
@@ -5606,19 +5625,10 @@ async fn handle_due(
     //
     // EmbeddedImage and LeakedInvitation stay on the LOCAL-state
     // check deliberately -- do NOT widen this to a blanket `_` arm.
-    // `message_is_present_live` lists only the newest `--limit 100`
-    // messages by claimed timestamp (river/cli's `message list` sorts
-    // on `message.time` and truncates). A FutureTimestamp offence's
-    // claimed time is itself set artificially ahead, so it always
-    // sorts newest and can never scroll past that limit -- the
-    // precondition the live check's safety argument depends on. An
-    // EmbeddedImage/LeakedInvitation offence carries an ORDINARY
-    // timestamp: in a busy room it can genuinely scroll past 100
-    // messages within its grace window, which would make the live
-    // check report "not present" for a violation that is very much
-    // still there, silently clearing enforcement and letting a real
-    // offender (e.g. someone who leaked a real invitation keypair)
-    // off without a ban. Local state has no such truncation.
+    // For these two an edit that removes the image or the link is
+    // compliance, and the local check sees it (it compares the content
+    // hash). `message_is_present_live` matches by message ID only, so
+    // it would ban a member who had edited the offence away.
     let presence = match (&pending.reason, pending.reaction_emoji.as_deref()) {
         (SelfDeleteReason::BadReaction, Some(emoji)) => reaction_is_present(
             &config.river,
@@ -8157,6 +8167,7 @@ fn kept_name_decision(
         decided_action: Action::Ban,
         classified_content_hash: message.content_hash(),
         second_opinion_note: None,
+        second_look_for: None,
     }
 }
 
@@ -8920,6 +8931,17 @@ struct NewcomerFallback<'a> {
     name_is_protected_identity: bool,
     /// Set only when the second opinion failed after the first one worked.
     first_opinion: Option<FirstOpinion>,
+    /// The reporter for whom the model is asked about `message` once more.
+    second_look_for: Option<&'a str>,
+}
+
+/// The same question was already put to the model. Nothing failed, so it is
+/// neither an outage nor a reason to fall back on other rules.
+fn is_duplicate_request(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::budget::BudgetDenied>(),
+        Some(crate::budget::BudgetDenied::DuplicateRequest)
+    )
 }
 
 /// A model call failed with `error`. An outage (anything but a budget refusal)
@@ -8938,6 +8960,9 @@ async fn on_model_failure(
 ) -> FallbackOutcome {
     use crate::budget::BudgetDenied;
     use crate::newcomer_fallback::Cause;
+    if is_duplicate_request(error) {
+        return FallbackOutcome::default();
+    }
     let (cause, text) = match error.downcast_ref::<BudgetDenied>() {
         // Money is spent: that says nothing about the newcomer.
         Some(denied @ (BudgetDenied::DailySpend | BudgetDenied::MonthlySpend)) => (
@@ -8992,6 +9017,25 @@ impl NewcomerFallback<'_> {
         record_unscreened: bool,
     ) -> FallbackOutcome {
         use crate::newcomer_fallback::{fallback_reason, FallbackInput};
+        // The rules stand in for a judgment the message never got. A second
+        // look follows one (or these rules already ran), so it leaves things
+        // as they are.
+        if self.second_look_for.is_some() {
+            let recorded = record_unscreened
+                && self
+                    .record(
+                        Action::Allow,
+                        Category::None,
+                        format!(
+                            "Report not reviewed by the model ({cause_text}); whatever was done about this message before stands."
+                        ),
+                    )
+                    .is_some();
+            return FallbackOutcome {
+                removed: false,
+                recorded,
+            };
+        }
         let reason = fallback_reason(
             &FallbackInput {
                 counts: self.counts,
@@ -9218,7 +9262,9 @@ impl NewcomerFallback<'_> {
                     "{reason} First opinion: {:?}/{:?}.",
                     first.decision.action, first.decision.category
                 );
-                text.truncate(240);
+                // The error quoted in it need not be ASCII.
+                let cut = (0..=240).rev().find(|&at| text.is_char_boundary(at));
+                text.truncate(cut.unwrap_or(0));
                 text
             }
             None => reason,
@@ -9234,8 +9280,11 @@ impl NewcomerFallback<'_> {
         let record = DecisionAuditRecord {
             schema_version: DECISION_AUDIT_SCHEMA_VERSION,
             decision_id: short_hash(&format!(
-                "newcomer-fallback:{}:{}:{}",
-                message.room_owner, message.author_id, message.message_id
+                "newcomer-fallback:{}:{}:{}{}",
+                message.room_owner,
+                message.author_id,
+                message.message_id,
+                second_look_suffix(self.second_look_for)
             )),
             recorded_at: Utc::now(),
             mode: self.config.service.mode,
@@ -9265,6 +9314,7 @@ impl NewcomerFallback<'_> {
             decided_action: action,
             classified_content_hash: message.content_hash(),
             second_opinion_note: None,
+            second_look_for: self.second_look_for.map(str::to_owned),
         };
         match self.audits.decisions.append(
             &record,
@@ -9366,13 +9416,21 @@ pub fn reconcile(
     Ok(actual)
 }
 
-fn request_id(pass: &str, message: &VerifiedMessage) -> String {
+/// The budget ledger refuses an id it has seen, so this decides what counts as
+/// the same question: a second look gets ids of its own, one set per reporter,
+/// so one member cannot keep asking until the model errs.
+fn request_id(pass: &str, message: &VerifiedMessage, second_look_for: Option<&str>) -> String {
     short_hash(&format!(
-        "{pass}:{}:{}:{}",
+        "{pass}:{}:{}:{}{}",
         message.room_owner,
         message.message_id,
-        message.content_hash()
+        message.content_hash(),
+        second_look_suffix(second_look_for)
     ))
+}
+
+fn second_look_suffix(reporter: Option<&str>) -> String {
+    reporter.map_or_else(String::new, |id| format!(":second-look:{id}"))
 }
 
 fn short_hash(value: &str) -> String {
@@ -11735,11 +11793,9 @@ mod tests {
         // for as long as the loop's own reservation state persists.
         //
         // EmbeddedImage/LeakedInvitation deliberately keep the LOCAL check
-        // (see the production code's own comment on this match) -- the live
-        // check's `--limit 100` truncation is safe only for a message whose
-        // claimed timestamp always sorts newest, which is true by
-        // construction for FutureTimestamp and NOT true for those two
-        // reasons. So this pin asserts exact PER-ARM routing rather than a
+        // (see the production code's own comment on this match): the live
+        // check matches by message ID only, so it cannot see that an offence
+        // was edited away. So this pin asserts exact PER-ARM routing rather than a
         // blanket "local cache never appears in this function" claim, which
         // would wrongly fail now that the local check legitimately remains
         // for two of the three message-based reasons.
@@ -11759,10 +11815,8 @@ mod tests {
                  &pending.member_id,&pending.target_content_hash,)"
             ),
             "EmbeddedImage and LeakedInvitation must keep the local-state presence check -- \
-             the live check's --limit 100 truncation is unsafe for a message whose claimed \
-             timestamp is ordinary rather than artificially future-dated, since it can \
-             genuinely scroll past the limit in a busy room and falsely read as deleted, \
-             letting a real offender (e.g. a leaked invitation) escape without a ban"
+             the live check matches by message ID only, so it would ban a member who had \
+             edited the image or the invitation away"
         );
         // `still_present` gates retract-vs-escalate below (`Ok(present) =>
         // present`, then `if !still_present { retract } else { escalate }`).
@@ -17548,6 +17602,7 @@ esac
                     budget: Default::default(),
                     name_is_protected_identity: protected_name,
                     first_opinion: None,
+                    second_look_for: None,
                 };
                 on_model_failure(&fallback, &error, record_unscreened)
                     .await
@@ -17706,6 +17761,61 @@ esac
                 f.fail("PROVCCCC", counts(9, 9, 0), false, spent(), true)
                     .await
             );
+        }
+
+        /// A long error that is not ASCII is cut between characters.
+        #[tokio::test]
+        async fn a_long_error_in_any_script_is_recorded() {
+            let f = FallbackRig::new(&[("PROVAAAA", true)]);
+            let message = newcomer_message("PROVAAAA", "msg");
+            let signals = temporal_signals(&message, &[]);
+            let fallback = NewcomerFallback {
+                config: &f.rig.config,
+                state: &f.rig.state,
+                audits: &f.audits,
+                message: &message,
+                context: &[],
+                tenure: &f.tenure,
+                signals: &signals,
+                counts: counts(0, 0, 0),
+                budget: Default::default(),
+                name_is_protected_identity: false,
+                first_opinion: Some(FirstOpinion {
+                    decision: crate::verdict::Decision {
+                        action: Action::Warn,
+                        category: Category::Abuse,
+                        reason: "x".into(),
+                        about_nickname: false,
+                    },
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cost_microusd: 0,
+                    latency_ms: 0,
+                }),
+                second_look_for: None,
+            };
+            // One of the two has a character across the cut.
+            for lead in ["", "x"] {
+                let reason = format!("{lead}{}", "é".repeat(200));
+                let record = fallback.record(Action::Allow, Category::None, reason);
+                let kept = record.unwrap().classifier.reason;
+                assert!((239..=240).contains(&kept.len()));
+            }
+        }
+
+        /// A question already put to the model is not a failure: no alarm, no
+        /// record, no rules.
+        #[tokio::test]
+        async fn a_duplicate_request_is_not_an_outage() {
+            let _alarms = crate::alarm::scoped();
+            let mut f = FallbackRig::new(&[("PROVAAAA", true)]);
+            let duplicate = anyhow::Error::new(crate::budget::BudgetDenied::DuplicateRequest);
+            assert!(
+                !f.fail("PROVAAAA", counts(9, 9, 0), false, duplicate, true)
+                    .await
+            );
+            assert!(f.decisions().is_empty() && f.bans().is_empty());
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::ModelCallFailing), 0);
         }
 
         // ---- through the real entry point -------------------------------
@@ -18274,8 +18384,20 @@ esac
             }
 
             async fn send_report(&self, reporter: &str, target_id: &str, target_author: &str) {
+                let id = format!("report-{reporter}");
+                self.send_report_as(&id, reporter, target_id, target_author)
+                    .await;
+            }
+
+            async fn send_report_as(
+                &self,
+                id: &str,
+                reporter: &str,
+                target_id: &str,
+                target_author: &str,
+            ) {
                 let message = VerifiedMessage {
-                    message_id: format!("report-{reporter}"),
+                    message_id: id.into(),
                     room_owner: OWNER.into(),
                     author_id: reporter.into(),
                     nickname: "reporter".into(),
@@ -18395,6 +18517,215 @@ esac
             assert_eq!(rows.len(), 1);
             assert!(!rows[0].clean);
             assert_eq!(rows[0].message_id, "OLDTIMER-0-1");
+        }
+
+        impl Live {
+            /// Six quick messages by one newcomer, each cleared by the model:
+            /// enough for the burst rule, had the model not answered.
+            async fn cleared_burst(&self) {
+                for n in 0..6 {
+                    self.send("PROVAAAA", n, &plain(n), n as i64, n as i64)
+                        .await;
+                }
+                assert_eq!(model_requests(self), 6);
+                assert_eq!(self.bans(), 0);
+            }
+
+            fn negative_reports(&self, reporter: &str) -> usize {
+                self.state
+                    .recent_negative_reports(
+                        OWNER,
+                        reporter,
+                        self.base,
+                        self.base + Duration::seconds(100),
+                    )
+                    .unwrap()
+            }
+        }
+
+        const BURST_MEMBERS: &[(&str, bool)] = &[("PROVAAAA", true), ("REPORTER", true)];
+
+        /// A report on a judged message gets a second look, and its outcome
+        /// counts for the reporter. Each reporter gets one, however often they
+        /// report it.
+        #[tokio::test]
+        async fn a_report_on_a_judged_message_gets_one_second_look_per_reporter() {
+            let _alarms = crate::alarm::scoped();
+            let live = Live::scripted(BURST_MEMBERS, &["allow:none"; 9]).await;
+            live.cleared_burst().await;
+            for id in ["first", "first", "another"] {
+                live.send_report_as(id, "REPORTER", "PROVAAAA-5-5", "PROVAAAA")
+                    .await;
+                assert_eq!(model_requests(&live), 7);
+                assert_eq!(live.negative_reports("REPORTER"), 1);
+            }
+            live.send_report("OLDTIMER", "PROVAAAA-5-5", "PROVAAAA")
+                .await;
+            assert_eq!(model_requests(&live), 8);
+            assert_eq!(live.negative_reports("OLDTIMER"), 1);
+            assert_eq!(live.bans(), 0);
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::ModelCallFailing), 0);
+        }
+
+        /// A report whose review fails must not run the newcomer rules on a
+        /// message the model already cleared.
+        #[tokio::test]
+        async fn a_report_that_cannot_be_reviewed_removes_nobody() {
+            let _alarms = crate::alarm::scoped();
+            let live = Live::scripted(BURST_MEMBERS, &["allow:none"; 6]).await;
+            live.cleared_burst().await;
+            live.send_report("REPORTER", "PROVAAAA-5-5", "PROVAAAA")
+                .await;
+            assert_eq!(model_requests(&live), 7, "the review was attempted");
+            assert_eq!(live.bans(), 0);
+            assert_eq!(live.ban_records("PROVAAAA"), 0);
+            assert_eq!(live.negative_reports("REPORTER"), 0);
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::ModelCallFailing), 1);
+            let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
+            let last = decisions.last().unwrap();
+            assert_eq!(last["decided_action"], "allow");
+            let reason = last["classifier"]["reason"].as_str().unwrap();
+            assert!(reason.contains("Report not reviewed"), "{reason}");
+        }
+
+        /// On arrival the second opinion overruled a ban. A report must not turn
+        /// that into a ban by asking again when no second opinion can be had.
+        #[tokio::test]
+        async fn an_unconfirmed_second_look_changes_nothing() {
+            let arrival = ["ban:abuse", "allow:none"];
+            // The provider fails, or the author's hourly allowance runs out.
+            for cap in [None, Some(3)] {
+                let _alarms = crate::alarm::scoped();
+                let answers = [arrival[0], arrival[1], "ban:abuse"];
+                let mut live = Live::scripted(BURST_MEMBERS, &answers).await;
+                live.tweak(|config| {
+                    if let Some(cap) = cap {
+                        config.limits.requests_per_author_hour = cap;
+                        config.limits.newcomer.requests_per_author_hour = cap;
+                    }
+                });
+                if cap.is_some() {
+                    // Leave one request in the lane that pays for reports.
+                    for id in ["a", "b"] {
+                        live.budgets
+                            .reserve(id, "PROVAAAA", 1, Utc::now(), &live.config.limits)
+                            .unwrap();
+                    }
+                }
+                live.send("PROVAAAA", 0, ORDINARY, 1, 1).await;
+                let before = live.rows("PROVAAAA");
+                assert!(before[0].clean && !before[0].pending);
+                live.send_report("REPORTER", "PROVAAAA-0-1", "PROVAAAA")
+                    .await;
+                assert_eq!(model_requests(&live), if cap.is_some() { 3 } else { 4 });
+                assert_eq!(live.bans(), 0);
+                assert_eq!(live.ban_records("PROVAAAA"), 0);
+                let after = live.rows("PROVAAAA");
+                assert!(after[0].clean && !after[0].pending, "judgment kept");
+                assert_eq!(live.negative_reports("REPORTER"), 0);
+                let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
+                let last = decisions.last().unwrap();
+                assert_eq!(last["second_look_for"], "REPORTER");
+                assert_ne!(last["decision_id"], decisions[0]["decision_id"]);
+            }
+        }
+
+        /// A report on a message nobody asked the model about is a first look,
+        /// where a failed second opinion leaves the first one standing.
+        #[tokio::test]
+        async fn a_report_on_an_unjudged_message_is_a_first_look() {
+            let live = Live::scripted(BURST_MEMBERS, &["warn:abuse"]).await;
+            live.send("OLDTIMER", 0, ORDINARY, 1, 1).await;
+            assert_eq!(model_requests(&live), 0);
+            live.send_report("REPORTER", "OLDTIMER-0-1", "OLDTIMER")
+                .await;
+            assert_eq!(model_requests(&live), 2);
+            let later = Utc::now() + Duration::days(1);
+            assert_eq!(live.state.due_low_severity(later).unwrap().len(), 1);
+            let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
+            assert_eq!(decisions.last().unwrap()["decided_action"], "warn");
+            assert!(decisions.last().unwrap().get("second_look_for").is_none());
+        }
+
+        /// The retry after an unusable second opinion is part of a second look.
+        #[tokio::test]
+        async fn a_second_look_gets_its_own_retry() {
+            let round = ["ban:abuse", "garbled:garbled", "allow:none"];
+            let live = Live::scripted(BURST_MEMBERS, &[round, round].concat()).await;
+            live.send("PROVAAAA", 0, ORDINARY, 1, 1).await;
+            assert_eq!(model_requests(&live), 3);
+            live.send_report("REPORTER", "PROVAAAA-0-1", "PROVAAAA")
+                .await;
+            assert_eq!(model_requests(&live), 6);
+            assert_eq!(live.bans(), 0);
+        }
+
+        /// A second look that agrees with the first does not punish twice.
+        #[tokio::test]
+        async fn a_report_on_a_warned_message_adds_nothing() {
+            let live = Live::scripted(BURST_MEMBERS, &["warn:abuse"; 4]).await;
+            live.send("PROVAAAA", 0, ORDINARY, 1, 1).await;
+            let queued = || {
+                let later = Utc::now() + Duration::days(1);
+                live.state.due_low_severity(later).unwrap().len()
+            };
+            assert_eq!(queued(), 1);
+            live.send_report("REPORTER", "PROVAAAA-0-1", "PROVAAAA")
+                .await;
+            assert_eq!(model_requests(&live), 4);
+            assert_eq!(live.bans(), 0);
+            assert_eq!(queued(), 1);
+        }
+
+        /// Five reports in a minute ban the reporter only if nothing was wrong
+        /// with what they reported, whatever the category.
+        #[tokio::test]
+        async fn only_reports_of_innocent_messages_count_as_abuse() {
+            for (finding, bans) in [("nudge:off_topic", 0), ("warn:nsfw", 0), ("allow:none", 1)] {
+                let live = Live::scripted(BURST_MEMBERS, &[finding; 10]).await;
+                for n in 0..5 {
+                    let at = 9 * n as i64;
+                    live.send("OLDTIMER", n, &format!("{ORDINARY} {n}"), at, at)
+                        .await;
+                }
+                assert_eq!(model_requests(&live), 0);
+                for n in 0..5 {
+                    live.send_report_as(
+                        &format!("r{n}"),
+                        "REPORTER",
+                        &format!("OLDTIMER-{n}-{}", 9 * n),
+                        "OLDTIMER",
+                    )
+                    .await;
+                }
+                assert_eq!(live.bans(), bans, "{finding}");
+                assert_eq!(live.ban_records("REPORTER"), bans, "{finding}");
+            }
+        }
+
+        /// A ban that came from a report names the model requests made for that
+        /// report, not those of the message's first judgment.
+        #[tokio::test]
+        async fn a_ban_on_a_report_names_the_reports_model_requests() {
+            let live =
+                Live::scripted(BURST_MEMBERS, &["allow:none", "ban:abuse", "ban:abuse"]).await;
+            live.send("PROVAAAA", 0, ORDINARY, 1, 1).await;
+            live.send_report("REPORTER", "PROVAAAA-0-1", "PROVAAAA")
+                .await;
+            assert_eq!(live.bans(), 1);
+            let bans = lines(&live._dir.path().join("ban-audit.jsonl"));
+            let ban = bans.last().unwrap();
+            let target: VerifiedMessage = serde_json::from_value(ban["trigger"].clone()).unwrap();
+            for pass in ["classifier", "verifier"] {
+                let id = ban["model"][format!("{pass}_request_id")].as_str().unwrap();
+                assert_ne!(id, request_id(pass, &target, None));
+                // The ledger knows it, so it is the id the call was made under.
+                assert!(matches!(
+                    live.budgets
+                        .reserve(id, "X", 1, Utc::now(), &live.config.limits),
+                    Err(crate::budget::BudgetDenied::DuplicateRequest)
+                ));
+            }
         }
 
         /// The flagged-link deadline ban goes through the same sponsored-member

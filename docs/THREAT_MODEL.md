@@ -276,8 +276,9 @@ is an error both models read. What is independent is
 a category loses that reason or reacquires a flat verdict.
 
 Every public action is re-decided by a second, stronger model, and that second
-decision is the one carried out. If it fails to answer, no action is taken and
-the audit record is still written.
+decision is the one carried out. If it fails to answer, the first decision stands,
+recorded as unconfirmed, except that an unconfirmed ban of a full member becomes a
+warning and an unconfirmed second look at a reported message does nothing.
 
 Low-severity nudges and warnings have a configurable grace period (60 seconds by
 default). If the Room Owner or a current deputy sends an authenticated reply to
@@ -916,7 +917,7 @@ to act.
   aliases were also widening what a model reply could say -- a reply of `hate`
   decoded to `Hostility` and was actionable.
 - Target identifiers in provider output are ignored even if the provider returns them.
-- Proposed bans require a separate verification pass, by a different model, with a minimal evidence view. Disagreement withholds the ban. A failed verifier CALL does not reach the policy at all -- it propagates out of message processing, so that message is not moderated.
+- Proposed bans require a separate verification pass, by a different model, with a minimal evidence view. Disagreement withholds the ban. A failed verifier call leaves the first decision standing, unconfirmed (see "Every public action is re-decided" above).
 - Protected-identity and descendant checks happen after classification in trusted code.
 - Model reasons are for audit only and are never displayed verbatim or executed.
 - Rapid edits are debounced. Enforcement uses the content hash that was actually classified and aborts if the current message changed.

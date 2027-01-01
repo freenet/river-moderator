@@ -711,6 +711,8 @@ struct ReportOutcome {
     room_owner: String,
     reporter_id: String,
     observed_at: DateTime<Utc>,
+    /// The classifier found something wrong with the reported message, in any
+    /// category. The name is older than that rule and is kept for stored rows.
     target_is_spam: bool,
 }
 

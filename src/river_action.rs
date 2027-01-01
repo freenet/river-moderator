@@ -1591,33 +1591,7 @@ pub async fn reaction_is_present(
     emoji: &str,
     member_id: &str,
 ) -> Result<bool> {
-    validate_executable(config.riverctl_path.as_path())?;
-    let mut command = Command::new(&config.riverctl_path);
-    command
-        .env_clear()
-        .env("RIVERCTL_NO_VERSION_CHECK", "1")
-        .arg("--no-version-check")
-        .arg("--node-url")
-        .arg(&config.node_url)
-        .arg("--config-dir")
-        .arg(&config.config_dir)
-        .arg("--format")
-        .arg("json")
-        .arg("message")
-        .arg("list")
-        .arg("--limit")
-        .arg("100")
-        .arg(room_owner)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(ACTION_TIMEOUT, command.output())
-        .await
-        .context("River list timed out")??;
-    anyhow::ensure!(output.status.success(), "River list failed");
-    let listed: Vec<ListedMessage> =
-        serde_json::from_slice(&output.stdout).context("invalid River list response")?;
+    let listed = list_presence(config, room_owner).await?;
     Ok(listed
         .iter()
         .find(|m| m.message_id == message_id)
@@ -1646,24 +1620,6 @@ pub async fn reaction_is_present(
 /// counts as NOT present, same as `reaction_is_present` -- it is gone from
 /// everyone's view either way.
 ///
-/// ONLY SAFE for an offence whose message is guaranteed to sort into the
-/// newest `--limit 100` for as long as it exists -- currently that means
-/// `SelfDeleteReason::FutureTimestamp` alone. `riverctl message list` sorts
-/// on the message's claimed `time` and truncates to `--limit`
-/// (`river/cli/src/commands/message.rs`); a future-dated message's claimed
-/// time is itself set artificially ahead (see
-/// `warnings::FUTURE_TIMESTAMP_WARNING`), so it always sorts newest and can
-/// never scroll past the limit. `EmbeddedImage`/`LeakedInvitation` carry an
-/// ORDINARY claimed timestamp and have no such guarantee: in a busy room one
-/// could genuinely scroll past 100 newer messages within its grace window,
-/// which would make this function falsely report "not present" for a
-/// violation that is very much still there -- silently clearing enforcement
-/// and letting a real offender (e.g. someone who leaked a real invitation
-/// keypair) off without a ban. Do NOT widen this function's use to those
-/// reasons without first replacing the flat `--limit` list with something
-/// that cannot truncate a still-present target out of view. See the call
-/// site in `timestamp_enforcement_loop`.
-///
 /// This also drops the author/content-hash comparison
 /// `ModerationState::message_is_current` used to make, so it narrows
 /// compliance to "deleted" only, not "deleted or edited away" -- correct for
@@ -1676,33 +1632,7 @@ pub async fn message_is_present_live(
     room_owner: &str,
     message_id: &str,
 ) -> Result<bool> {
-    validate_executable(config.riverctl_path.as_path())?;
-    let mut command = Command::new(&config.riverctl_path);
-    command
-        .env_clear()
-        .env("RIVERCTL_NO_VERSION_CHECK", "1")
-        .arg("--no-version-check")
-        .arg("--node-url")
-        .arg(&config.node_url)
-        .arg("--config-dir")
-        .arg(&config.config_dir)
-        .arg("--format")
-        .arg("json")
-        .arg("message")
-        .arg("list")
-        .arg("--limit")
-        .arg("100")
-        .arg(room_owner)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(ACTION_TIMEOUT, command.output())
-        .await
-        .context("River list timed out")??;
-    anyhow::ensure!(output.status.success(), "River list failed");
-    let listed: Vec<ListedMessage> =
-        serde_json::from_slice(&output.stdout).context("invalid River list response")?;
+    let listed = list_presence(config, room_owner).await?;
     Ok(message_id_present(&listed, message_id))
 }
 
@@ -1764,12 +1694,21 @@ pub(crate) fn parse_live_messages(stdout: &[u8]) -> Result<Vec<LiveMessage>> {
 ///
 /// For decisions that must not rest on local state, which misses deletions
 /// made during a reader stall or a restart (see `message_is_present_live`).
-/// Unlike that function it is not truncated to the newest 100, so it is safe
-/// for a message with an ordinary timestamp.
 pub async fn list_room_messages_live(
     config: &RiverConfig,
     room_owner: &str,
 ) -> Result<Vec<LiveMessage>> {
+    parse_live_messages(&list_whole_room(config, room_owner).await?)
+}
+
+/// The whole room, as far as telling what is still there needs it.
+async fn list_presence(config: &RiverConfig, room_owner: &str) -> Result<Vec<ListedMessage>> {
+    serde_json::from_slice(&list_whole_room(config, room_owner).await?)
+        .context("invalid River list response")
+}
+
+/// The output of `riverctl message list` for every message the room holds.
+async fn list_whole_room(config: &RiverConfig, room_owner: &str) -> Result<Vec<u8>> {
     validate_executable(config.riverctl_path.as_path())?;
     let mut command = Command::new(&config.riverctl_path);
     command
@@ -1795,7 +1734,7 @@ pub async fn list_room_messages_live(
         .await
         .context("River list timed out")??;
     validate_output_with_limit(&output, "River room list", MAX_ROOM_LIST_OUTPUT_BYTES)?;
-    parse_live_messages(&output.stdout)
+    Ok(output.stdout)
 }
 
 /// Pulled out of `message_is_present_live` so its matching logic is directly
@@ -3194,6 +3133,51 @@ mod tests {
         );
         assert_eq!(parse_riverctl_version("garbage"), None);
         assert!((0, 2, 29) < MIN_PROVISIONAL_RIVERCTL && (0, 3, 0) >= MIN_PROVISIONAL_RIVERCTL);
+    }
+
+    /// A busy room: the message that matters is older than the newest 100.
+    #[tokio::test]
+    async fn presence_is_read_from_the_whole_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<String> = (0..150)
+            .map(|n| match n {
+                0 => r#"{"message_id":"0","reactors":{"x":["MEMBER"]}}"#.to_owned(),
+                n => format!(r#"{{"message_id":"{n}"}}"#),
+            })
+            .collect();
+        std::fs::write(dir.path().join("rows"), rows.join("\n") + "\n").unwrap();
+        // Like riverctl: oldest first, cut to the newest `--limit`.
+        let bin = write_binary(
+            dir.path(),
+            "riverctl",
+            &format!(
+                "#!/bin/sh\nPATH=/usr/bin:/bin\nwhile [ \"$1\" != --limit ]; do shift; done\n\
+                 echo \"[$(tail -n \"$2\" '{}' | paste -sd, -)]\"\n",
+                dir.path().join("rows").display()
+            ),
+        );
+        let config = riverctl_config(&bin);
+        let reacting = |id: &'static str, emoji: &'static str, member: &'static str| {
+            let config = config.clone();
+            async move {
+                reaction_is_present(&config, "OWNERX", id, emoji, member)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(reacting("0", "x", "MEMBER").await);
+        assert!(!reacting("0", "x", "OTHER").await);
+        assert!(!reacting("0", "y", "MEMBER").await);
+        assert!(!reacting("149", "x", "MEMBER").await);
+        for (id, present) in [("0", true), ("149", true), ("150", false)] {
+            assert_eq!(
+                message_is_present_live(&config, "OWNERX", id)
+                    .await
+                    .unwrap(),
+                present,
+                "message {id}"
+            );
+        }
     }
 
     /// Version is the primary signal and the marker text the fallback; neither
