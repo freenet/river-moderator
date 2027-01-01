@@ -154,6 +154,25 @@ pub struct BannedKeyRecord {
     /// and not counted by the inviter alert.
     #[serde(default)]
     pub cascade: bool,
+    /// The inviter's full key at the latest ban of this key as a FULL member. Kept
+    /// when the key is banned again as a provisional one, which has no inviter.
+    /// Read through `banned_membership`.
+    #[serde(default)]
+    pub full_member_inviter_key: Option<String>,
+}
+
+impl BannedKeyRecord {
+    /// The full membership this key was banned on, named by its inviter's full
+    /// key. Records written before `full_member_inviter_key` say the same by being
+    /// of a full member.
+    pub fn banned_membership(&self) -> Option<&str> {
+        let of_this_ban = || {
+            (!self.provisional && !self.cascade)
+                .then_some(self.invited_by_key.as_deref())
+                .flatten()
+        };
+        self.full_member_inviter_key.as_deref().or_else(of_this_ban)
+    }
 }
 
 /// A member the bot sponsored.
@@ -2496,8 +2515,8 @@ impl ModerationState {
     /// Release the marker for `target` when it is a CLAIM THAT DID NOT HOLD: it
     /// is older than `settle` (so the ban it recorded has had time to land) and
     /// the caller has just seen the target present in the room. Frees the
-    /// marker and its rate-limit slot, so the caller can claim again within the
-    /// budget. Returns the released claim. The caller decides "present" from a
+    /// marker, so the caller can claim again within the budget; the earlier send
+    /// keeps its rate-limit slot. Returns the released claim. The caller decides "present" from a
     /// fresh roster; this only enforces the settle time.
     ///
     /// Why: a ban can be dropped by the room (the capped provisional list
@@ -2537,6 +2556,13 @@ impl ModerationState {
         Ok(())
     }
 
+    /// The ban claim for this member, under either marker form.
+    pub fn ban_claim(&self, room_owner: &str, member_id: &str) -> Result<Option<PendingBan>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PENDING_BANS)?;
+        Ok(find_marker(&table, room_owner, member_id)?.map(|(_, claim)| claim))
+    }
+
     /// Is there a ban claim for this member, under either marker form?
     pub fn has_pending_ban(
         &self,
@@ -2544,9 +2570,7 @@ impl ModerationState {
         member_id: &str,
         _verifying_key: Option<&str>,
     ) -> Result<bool> {
-        let read = self.database.begin_read()?;
-        let table = read.open_table(PENDING_BANS)?;
-        Ok(find_marker(&table, room_owner, member_id)?.is_some())
+        Ok(self.ban_claim(room_owner, member_id)?.is_some())
     }
 
     /// Forget a banned-key record: the operator override, and the automatic
@@ -7643,6 +7667,7 @@ mod name_notice_tests {
                 invited_by: None,
                 invited_by_key: None,
                 cascade: false,
+                full_member_inviter_key: None,
             };
             state.record_banned_key(&record).unwrap();
             assert_eq!(state.banned_key("room", "KEY-M").unwrap(), Some(record));

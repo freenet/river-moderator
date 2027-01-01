@@ -839,6 +839,19 @@ pub async fn fetch_banned_ids(
     config: &RiverConfig,
     room_owner: &str,
 ) -> Result<std::collections::HashSet<String>> {
+    banned_ids_from(&read_ban_list(config, room_owner).await?, true)
+}
+
+/// As `fetch_banned_ids`, without the provisional bans: those keep a key out
+/// only as a provisional member, and say nothing about a full one.
+pub async fn fetch_full_member_banned_ids(
+    config: &RiverConfig,
+    room_owner: &str,
+) -> Result<std::collections::HashSet<String>> {
+    banned_ids_from(&read_ban_list(config, room_owner).await?, false)
+}
+
+async fn read_ban_list(config: &RiverConfig, room_owner: &str) -> Result<Vec<u8>> {
     validate_executable(config.riverctl_path.as_path())?;
     let mut command = base_command(config);
     command
@@ -853,7 +866,7 @@ pub async fn fetch_banned_ids(
         .await
         .context("River ban list timed out")??;
     validate_list_output(&output, "River ban list")?;
-    banned_ids_from(&output.stdout)
+    Ok(output.stdout)
 }
 
 #[derive(Debug, Deserialize)]
@@ -866,9 +879,16 @@ struct ListedBan {
     /// removal, and neither is an absent or unrecognised value.
     #[serde(default)]
     enforcement: String,
+    /// On the room's separate list of bans of provisional members. Absent for an
+    /// ordinary ban.
+    #[serde(default)]
+    provisional: bool,
 }
 
-fn banned_ids_from(stdout: &[u8]) -> Result<std::collections::HashSet<String>> {
+fn banned_ids_from(
+    stdout: &[u8],
+    with_provisional: bool,
+) -> Result<std::collections::HashSet<String>> {
     let listed: Vec<ListedBan> =
         serde_json::from_slice(stdout).context("invalid River ban list response")?;
     // If no row carries a value this code recognises (the field is missing, or
@@ -899,6 +919,7 @@ fn banned_ids_from(stdout: &[u8]) -> Result<std::collections::HashSet<String>> {
         // River prunes a member only together with their messages, so the
         // replies being retracted already answer nothing.
         .filter(|ban| matches!(ban.enforcement.as_str(), "enforcing" | "undetermined"))
+        .filter(|ban| with_provisional || !ban.provisional)
         .map(|ban| ban.banned_user_id)
         .collect())
 }
@@ -2784,7 +2805,7 @@ mod tests {
           {"banned_user_id": "USERAK22", "banned_by_id": "USERAB22", "banned_at_secs": 1791051000, "enforcement": "undetermined"},
           {"banned_user_id": "BACKAGAIN", "banned_by_id": "PRUNEDDEP", "banned_at_secs": 1791051000, "enforcement": "inert"}
         ]"#;
-        let banned = banned_ids_from(output).unwrap();
+        let banned = banned_ids_from(output, true).unwrap();
         // An inert ban keeps no one out, so it is not evidence of removal.
         assert!(!banned.contains("BACKAGAIN"));
         assert_eq!(banned.len(), 2);
@@ -2795,14 +2816,14 @@ mod tests {
           {"banned_user_id": "FUTURE01", "enforcement": "reinstated"},
           {"banned_user_id": "ENFORCED", "enforcement": "enforcing"}
         ]"#;
-        let only_known = banned_ids_from(unknown).unwrap();
+        let only_known = banned_ids_from(unknown, true).unwrap();
         assert_eq!(only_known.len(), 1);
         assert!(only_known.contains("ENFORCED"));
         assert!(banned.contains("USERAK22"));
         assert!(banned.contains("USERAH22"));
-        assert!(banned_ids_from(b"[]").unwrap().is_empty());
+        assert!(banned_ids_from(b"[]", true).unwrap().is_empty());
         // A malformed answer is an error, never "nobody is banned".
-        assert!(banned_ids_from(b"not json").is_err());
+        assert!(banned_ids_from(b"not json", true).is_err());
     }
 
     /// The ban path must not regain a comparison against a pinned contract key.

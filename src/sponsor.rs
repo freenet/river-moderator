@@ -1517,6 +1517,7 @@ mod tests {
             invited_by: None,
             invited_by_key: None,
             cascade: false,
+            full_member_inviter_key: None,
         }
     }
 
@@ -2156,6 +2157,7 @@ esac
                 invited_by: Some(inviter.into()),
                 invited_by_key: None,
                 cascade: false,
+                full_member_inviter_key: None,
             })
             .unwrap();
     }
@@ -2461,6 +2463,7 @@ esac
                 invited_by: Some("INVITER1".into()),
                 invited_by_key: None,
                 cascade: false,
+                full_member_inviter_key: None,
             })
             .unwrap();
         rig.sweep().await;
@@ -3513,6 +3516,7 @@ esac
                     invited_by: Some(label.into()),
                     invited_by_key: Some(key.into()),
                     cascade: false,
+                    full_member_inviter_key: None,
                 })
                 .unwrap();
         };
