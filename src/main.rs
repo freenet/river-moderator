@@ -308,11 +308,6 @@ async fn evaluate(config: &Config, fixture: &PathBuf) -> anyhow::Result<()> {
     let mut passed = 0usize;
     for case in &cases {
         let payload = serde_json::to_vec(&case.payload)?;
-        anyhow::ensure!(
-            payload.len() <= config.model.max_input_bytes as usize,
-            "fixture case {} exceeds model input limit",
-            case.name
-        );
         let started = std::time::Instant::now();
         let result = metered_classify(
             config,

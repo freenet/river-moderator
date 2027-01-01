@@ -222,6 +222,9 @@ impl SponsorConfig {
     }
 }
 
+/// Bytes reserved in every model request for the prompt, schema and envelope.
+pub const MODEL_REQUEST_OVERHEAD_BYTES: u64 = 6_000;
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
@@ -291,8 +294,8 @@ impl Config {
             "model max_response_bytes is invalid"
         );
         anyhow::ensure!(
-            self.model.max_input_bytes > 0,
-            "max_input_bytes must be positive"
+            self.model.max_input_bytes >= MODEL_REQUEST_OVERHEAD_BYTES,
+            "max_input_bytes must be at least {MODEL_REQUEST_OVERHEAD_BYTES}, the fixed part of every request"
         );
         anyhow::ensure!(
             self.model.max_output_tokens > 0,
@@ -867,6 +870,8 @@ pub struct ModelConfig {
     pub api_key_file: Option<PathBuf>,
     pub request_timeout_seconds: u64,
     pub max_response_bytes: usize,
+    /// How large a request may grow by adding earlier messages as context. A
+    /// message that is larger than this by itself is still sent, whole.
     pub max_input_bytes: u64,
     pub max_output_tokens: u64,
     pub classifier_input_microusd_per_million_tokens: u64,
@@ -896,11 +901,7 @@ impl ModelConfig {
         request_bytes: u64,
         role: ModelRole,
     ) -> Result<u64> {
-        anyhow::ensure!(
-            request_bytes <= self.max_input_bytes,
-            "request exceeds max_input_bytes"
-        );
-        self.token_cost_microusd(request_bytes, self.max_output_tokens, role)
+        self.maximum_request_cost_with_output_microusd(request_bytes, self.max_output_tokens, role)
     }
 
     /// The output budget for the one retry of a second opinion that ran out of
@@ -914,16 +915,14 @@ impl ModelConfig {
     }
 
     /// The worst-case cost of a request with an explicit output-token budget.
+    /// Any size is priced, never refused: `max_input_bytes` bounds context, not
+    /// the judged message, and the budget is what limits spending.
     pub fn maximum_request_cost_with_output_microusd(
         &self,
         request_bytes: u64,
         output_tokens: u64,
         role: ModelRole,
     ) -> Result<u64> {
-        anyhow::ensure!(
-            request_bytes <= self.max_input_bytes,
-            "request exceeds max_input_bytes"
-        );
         self.token_cost_microusd(request_bytes, output_tokens, role)
     }
 
@@ -1567,9 +1566,13 @@ mod tests {
                 .unwrap(),
             4_200
         );
-        assert!(model
-            .maximum_request_cost_microusd(4_001, ModelRole::Classifier)
-            .is_err());
+        // A message larger than the context limit is priced at its full size.
+        assert_eq!(
+            model
+                .maximum_request_cost_microusd(8_000, ModelRole::Classifier)
+                .unwrap(),
+            440
+        );
     }
 
     #[test]
@@ -1994,7 +1997,7 @@ mod tests {
     /// A service id without a pinned key fails validation; a protected id
     /// without one still loads (it is logged).
     #[test]
-    fn validation_requires_a_pinned_key_for_service_ids() {
+    fn validation_checks_pinned_keys_and_the_input_limit() {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/config.synthetic.toml"
@@ -2030,6 +2033,12 @@ mod tests {
         );
         // The same id pinned to the same key in both lists is fine (the synthetic config does it).
         assert!(load(&text).is_ok());
+        // An input limit below the fixed part of every request is a mistake.
+        let mut config = load(&text).unwrap();
+        config.model.max_input_bytes = MODEL_REQUEST_OVERHEAD_BYTES;
+        assert!(config.validate().is_ok());
+        config.model.max_input_bytes -= 1;
+        assert!(config.validate().is_err());
         // A protected id with no key still loads.
         let mut config = load(&text).unwrap();
         config.room.protected_member_ids.push("NOKEY001".into());

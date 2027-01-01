@@ -12,7 +12,7 @@ use crate::{
     },
     budget::{BudgetLane, BudgetLedger},
     classifier::{build_payload, PayloadInput, POLICY_VERSION},
-    config::{Config, FlaggedSite, Mode, ModelProvider, ModelRole},
+    config::{Config, FlaggedSite, Mode, ModelProvider, ModelRole, MODEL_REQUEST_OVERHEAD_BYTES},
     event::{temporal_signals, TemporalSignals, VerifiedMessage},
     impersonation::{comparable, deadline_outcome, retry_after_failure, DeadlineOutcome, Retry},
     membership::{MemberRegistry, TrustTier},
@@ -35,7 +35,6 @@ use crate::{
     warnings::{impersonation_warning, nudge_text},
 };
 
-const MODEL_REQUEST_OVERHEAD_BYTES: u64 = 6_000;
 const HISTORY_MESSAGES: usize = 200;
 
 #[derive(Clone)]
@@ -2629,8 +2628,7 @@ async fn process_message(
     let payload_limit = config
         .model
         .max_input_bytes
-        .checked_sub(MODEL_REQUEST_OVERHEAD_BYTES)
-        .context("model input limit is smaller than fixed request overhead")?;
+        .saturating_sub(MODEL_REQUEST_OVERHEAD_BYTES);
     let ambiguous_labels = roster.read().await.ambiguous_labels.clone();
     let payload = build_payload(
         PayloadInput {
@@ -18840,6 +18838,48 @@ esac
             );
         }
 
+        /// Fill the stored history with the longest messages, in the characters
+        /// that take the most room in a record, from another member.
+        fn fill_history(live: &Live) {
+            for n in 0..25 {
+                let at = live.base - Duration::seconds(100 - n);
+                let message = VerifiedMessage {
+                    message_id: format!("OLDTIMER-{n}"),
+                    room_owner: OWNER.into(),
+                    author_id: "OLDTIMER".into(),
+                    nickname: "old-timer".into(),
+                    content: "\u{1}".repeat(4096),
+                    author_claimed_at: at,
+                    first_observed_at: at,
+                    edited: false,
+                    reply_to_message_id: None,
+                    reply_to_author_id: None,
+                    mentions: None,
+                    author_verifying_key: Some("KEYOLDTIMER".into()),
+                };
+                live.state.record_message(message, 100, 4096).unwrap();
+            }
+        }
+
+        /// The size of the surrounding conversation never costs a judgment its
+        /// record or its action, whoever decided it.
+        #[tokio::test]
+        async fn a_bulky_history_does_not_stop_a_ban() {
+            let live = Live::scripted(&[("PROVAAAA", true)], &["ban:abuse", "ban:abuse"]).await;
+            fill_history(&live);
+            live.send("PROVAAAA", 0, "buy my coins now, link in bio", 0, 0)
+                .await;
+            let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(decisions[0]["decided_action"], "ban");
+            assert_eq!(live.bans(), 1);
+
+            let live = Live::new(&[("PROVAAAA", true)], true).await;
+            fill_history(&live);
+            live.after_silence();
+            assert_eq!(live.flood("PROVAAAA", 0, 10, &plain).await, Some(4));
+        }
+
         /// High-signal messages are routed to the general lane. Their author is
         /// still removed when the model has no verdict: the fallback does not
         /// depend on the lane.
@@ -23751,6 +23791,52 @@ esac
         const WARN: Reply = Reply::Verdict("warn", "abuse");
         const ALLOW: Reply = Reply::Verdict("allow", "none");
         const SPAM: &str = "buy my coins now, link in bio";
+
+        /// Every message the service stores can be put to the model, whole,
+        /// however much longer it gets when encoded as JSON.
+        #[tokio::test]
+        async fn the_longest_stored_message_is_judged_whole() {
+            for text in ["x", "\"", "\\", "\n", "\u{1}", "a\""] {
+                let content = text.repeat(4096 / text.len());
+                let run =
+                    Scripted::run_cfg(vec![BAN, BAN], "NEWCOMER", false, &content, |_| {}).await;
+                assert_eq!(run.model_calls(), 2, "{text:?}: both opinions");
+                assert_eq!(
+                    requests_targeting(&run.requests, &content),
+                    2,
+                    "{text:?}: the model reads the message unaltered"
+                );
+                assert_eq!(run.record()["decided_action"], "ban", "{text:?}");
+                assert_eq!(run.ban_calls(), 1, "{text:?}");
+            }
+        }
+
+        /// An input limit with no room for anything but the fixed part costs the
+        /// model its context, never the message.
+        #[tokio::test]
+        async fn a_limit_with_no_room_for_context_still_judges_the_message() {
+            let run = Scripted::run_cfg(vec![BAN, BAN], "NEWCOMER", false, SPAM, |config| {
+                config.model.max_input_bytes = MODEL_REQUEST_OVERHEAD_BYTES;
+            })
+            .await;
+            assert_eq!(requests_targeting(&run.requests, SPAM), 2);
+            assert_eq!(run.ban_calls(), 1);
+        }
+
+        /// How many requests carried `content` as their target message.
+        fn requests_targeting(
+            requests: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+            content: &str,
+        ) -> usize {
+            let mut payloads = Vec::new();
+            for body in requests.lock().unwrap().iter() {
+                classifier_payloads(body, &mut payloads);
+            }
+            payloads
+                .iter()
+                .filter(|p| p["untrusted_data"]["target_message"]["content"] == content)
+                .count()
+        }
 
         /// A severe first pass whose second opinion is incomplete twice keeps its
         /// action, is recorded as unconfirmed, and raises the alarm.
