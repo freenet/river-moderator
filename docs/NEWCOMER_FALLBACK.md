@@ -5,9 +5,9 @@ cap, a timeout, a 5xx, a 429), the service applies a few zero-cost rules to a
 PROVISIONAL (proof-of-work) author. Full members, deputies, protected and
 service ids are never touched.
 
-The rules run on an author's own messages as they arrive, never on a spam
-report: a report whose review fails raises the usual alarm and is recorded as
-not reviewed, and the reported member is left alone.
+A spam report on a message the model was already asked about never runs these
+rules. If the model fails on it, the usual alarm is raised, the report is recorded
+as not reviewed, and the earlier decision on the message stands.
 
 ## Rules
 
@@ -45,7 +45,8 @@ happened: read it, do not infer from `decided_action`. A `ban` record is a
 removal attempt (one per author removal; in shadow mode `mode = "shadow"` and
 nobody was removed). An `allow` record means the message went unscreened and
 either no rule applied, the author is not a provisional member, or a rule
-matched but the hourly cap was reached. `ban-audit.jsonl` has the matching ban
+matched but the hourly cap was reached; or, with `second_look_for` set, that a
+report was not reviewed. `ban-audit.jsonl` has the matching ban
 attempt and its outcome, which is the proof that someone was removed.
 
 ## A misclassified newcomer

@@ -161,6 +161,12 @@ impl BudgetLedger {
         Ok(Self { database })
     }
 
+    /// Whether a call was ever reserved under this id, whatever came of it.
+    pub fn has_request(&self, request_id: &str) -> anyhow::Result<bool> {
+        let read = self.database.begin_read()?;
+        Ok(read.open_table(RESERVATIONS)?.get(request_id)?.is_some())
+    }
+
     pub fn reserve(
         &self,
         request_id: &str,

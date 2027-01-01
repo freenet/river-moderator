@@ -311,8 +311,8 @@ context and timestamps to the classifier/verifier. Deterministic high-signal
 events such as extreme bursts, duplicate floods, oversized ASCII walls, and
 common unsolicited-contact lures also trigger review. Five reports from one
 member within sixty seconds are treated as report flooding and enter the same
-guarded ban path. Only reports whose targets were adjudicated as non-spam count
-toward that threshold; reports of confirmed spam, scams, phishing, or flooding
-do not punish the reporter. Each report is reviewed once, even when its target was
-already judged, and counts against the reporter's hourly request limit, not the
-reported member's.
+guarded ban path. Only reports of messages the classifier finds nothing wrong
+with count toward that threshold; a report of a message it would act on, in any
+category, does not punish the reporter. A message that was already judged, as a
+newcomer's is on arrival, gets one second look per reporter, which acts only on a
+finding that the second opinion confirms.
