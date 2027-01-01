@@ -1298,7 +1298,9 @@ pub struct PolicyConfig {
     pub provisional_future_ban_seconds: i64,
     /// Keys the bot must not re-ban although its record says it banned them
     /// (the owner unbanned, re-invited or sponsored them). The sweep clears
-    /// these from the banned-key record.
+    /// these from the banned-key record. A full member listed here whom the bot
+    /// once banned is not banned for a later offence either: that raises
+    /// `returned_member_not_banned` instead.
     #[serde(default)]
     pub banned_key_overrides: Vec<String>,
     /// How long a formal warning to a member stays in the durable warned-key

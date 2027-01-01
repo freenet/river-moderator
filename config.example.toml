@@ -147,6 +147,8 @@ provisional_future_skew_seconds = 300
 # and recorded and the existing wrong-clock notice handling applies.
 provisional_future_ban_seconds = 86400
 # Keys the bot must not re-ban (the owner unbanned, re-invited or sponsored them).
+# A full member listed here whom the bot once banned is not banned for a later
+# offence either: that raises an alarm instead.
 banned_key_overrides = []
 # How long a formal warning stays in the durable warned-key record.
 warned_key_expiry_days = 30

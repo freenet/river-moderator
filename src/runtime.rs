@@ -3305,7 +3305,7 @@ async fn claim_ban_for_member(
     )
     .await;
     let root = bot_owned_root_of(config, state, &pending, target.class).await;
-    let mut claim = claim_for_target(
+    let claim = claim_for_target(
         config,
         state,
         &pending,
@@ -3313,22 +3313,40 @@ async fn claim_ban_for_member(
         root.as_ref(),
         Utc::now(),
     )?;
-    if claim == BanClaim::AlreadyPending
-        && release_stale_claim(config, state, &pending, &target).await
-    {
-        // A new SEND, so a new budget row: the earlier ban spent its slot and
-        // keeps it.
-        pending.decision_id = format!("{}-reban{}", pending.decision_id, Utc::now().timestamp());
-        claim = claim_for_target(
-            config,
-            state,
-            &pending,
-            target.class,
-            root.as_ref(),
-            Utc::now(),
-        )?;
+    if claim != BanClaim::AlreadyPending {
+        return Ok((claim, target, pending));
     }
-    Ok((claim, target, pending))
+    // The claim in the way may be of a ban that did not hold. Then claim again,
+    // for the target as the room lists it now.
+    let Some(current) = stale_claim_target(config, state, &pending).await else {
+        return Ok((claim, target, pending));
+    };
+    let Some(old) = release_stale_claim(state, &pending) else {
+        return Ok((claim, target, pending));
+    };
+    if pending.verifying_key.is_none() {
+        pending.verifying_key = current.verifying_key.clone();
+    }
+    let root = bot_owned_root_of(config, state, &pending, current.class).await;
+    // A new SEND, so a new budget row: the earlier ban spent its slot and
+    // keeps it.
+    pending.decision_id = format!("{}-reban{}", pending.decision_id, Utc::now().timestamp());
+    let claim = claim_for_target(
+        config,
+        state,
+        &pending,
+        current.class,
+        root.as_ref(),
+        Utc::now(),
+    );
+    if !matches!(claim, Ok(BanClaim::Claimed | BanClaim::AlreadyPending)) {
+        // Not banned after all. The old claim goes back, so that the next attempt
+        // asks again whether it is stale.
+        if let Err(error) = state.mark_pending_ban(&old) {
+            tracing::error!(error = %format!("{error:#}"), "could not put back a released ban claim");
+        }
+    }
+    Ok((claim?, current, pending))
 }
 
 /// A ban of an account the bot first saw less than this long ago uses the
@@ -3635,6 +3653,7 @@ fn record_cascaded(state: &ModerationState, pending: &PendingBan, taken: &Cascad
                 .cloned(),
             invited_by_key: inviter_key,
             cascade: true,
+            full_member_inviter_key: None,
         };
         if let Err(error) = state.record_banned_key(&record) {
             tracing::error!(error = %format!("{error:#}"), "could not record a cascaded member");
@@ -3648,61 +3667,53 @@ fn record_cascaded(state: &ModerationState, pending: &PendingBan, taken: &Cascad
 const REBAN_SETTLE_SECONDS: i64 = 180;
 
 /// Whether a full member the bot banned is in the room on the SAME membership it
-/// banned: the ban was of a full member, and the room still names the inviter
-/// recorded with it, by full key. River has no way to take a ban back, and a
-/// member who is let in again by someone else gets that person as inviter, so the
-/// same inviter means that only the ban went away (the room's ban list is capped).
+/// banned: the room still names the inviter recorded with the ban, by full key.
+/// River has no way to take a ban back, and a member who is let in again by
+/// someone else gets that person as inviter, so the same inviter means that only
+/// the ban went away (the room's ban list is capped).
 ///
-/// Anything else (another inviter, a key banned as a provisional member and since
-/// sponsored, no inviter key on either side) may be someone's decision to let
-/// them in. Not told apart: the same inviter admitting the same key once more,
-/// which produces the identical invitation.
+/// Anything else (another inviter, a key only ever banned as a provisional member
+/// and since sponsored, no inviter key on either side) may be someone's decision
+/// to let them in. Not told apart: the same inviter admitting the same key once
+/// more, which produces the identical invitation.
 fn on_the_banned_membership(
     recorded: &crate::state::BannedKeyRecord,
     inviter_key: Option<&str>,
 ) -> bool {
-    !recorded.provisional
-        && !recorded.cascade
-        && inviter_key.is_some()
-        && recorded.invited_by_key.as_deref() == inviter_key
+    inviter_key.is_some() && recorded.banned_membership() == inviter_key
 }
 
 /// The marker says this member was banned, and they are being moderated again.
 /// A claim records an ATTEMPT, so before honouring it, ask the room twice: is
 /// the member still listed on a fresh roster, and is the ban absent from the
 /// room's ban list? Only then did the ban not hold (a capped list dropped it),
-/// and the marker is released so the ban can be made again. The earlier send
-/// keeps its budget slot.
+/// and the claim may be released so the ban can be made again.
 ///
 /// A FULL member may also be there because someone let them in again, which is
-/// not the bot's to undo. Their claim is released only when they are on the
+/// not the bot's to undo. Their claim is stale only when they are on the
 /// membership that was banned (`on_the_banned_membership`) and the operator has
-/// not overridden the key. Otherwise it is kept, and an alarm (one per member a
+/// not overridden the key. Otherwise it stands, and an alarm (one per member a
 /// day) asks a human to decide.
 ///
-/// Returns whether a claim was released. An unreadable roster or ban list, or
-/// an absent member, keeps the claim.
-async fn release_stale_claim(
+/// Returns the target as the room lists it now if the claim is stale. Releases
+/// nothing. An unreadable roster or ban list, or an absent member, keeps the claim.
+async fn stale_claim_target(
     config: &Config,
     state: &ModerationState,
     pending: &PendingBan,
-    target: &crate::river_action::BanTarget,
-) -> bool {
+) -> Option<crate::river_action::BanTarget> {
     use crate::river_action::BanTargetClass;
-    if target.class == BanTargetClass::Unknown {
-        return false;
-    }
     // Still settling: not evidence of anything yet, and no reason to read the room.
-    let settle = Duration::seconds(REBAN_SETTLE_SECONDS);
     match state.ban_claim(&pending.room_owner, &pending.member_id) {
-        Ok(Some(claim)) if claim.created_at <= Utc::now() - settle => {}
-        Ok(_) => return false,
+        Ok(Some(claim))
+            if claim.created_at <= Utc::now() - Duration::seconds(REBAN_SETTLE_SECONDS) => {}
+        Ok(_) => return None,
         Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "could not read a ban claim; keeping it");
-            return false;
+            return None;
         }
     }
-    let present = match crate::river_action::target_is_present(
+    match crate::river_action::target_is_present(
         &config.river,
         &pending.room_owner,
         &pending.member_id,
@@ -3710,21 +3721,39 @@ async fn release_stale_claim(
     )
     .await
     {
-        Ok(present) => present,
+        Ok(true) => {}
+        Ok(false) => return None,
         Err(error) => {
             tracing::warn!(
                 member_id = %pending.member_id,
                 error = %format!("{error:#}"),
                 "could not read the roster to check whether an earlier ban held; keeping the claim"
             );
-            return false;
+            return None;
         }
-    };
-    if !present {
-        return false;
     }
-    match crate::river_action::fetch_banned_ids(&config.river, &pending.room_owner).await {
-        Ok(banned) if banned.contains(&pending.member_id) => return false,
+    // Class and inviter from the roster just read: an older one may not list a
+    // member who has only now come back.
+    let target = crate::river_action::resolve_ban_target_by(
+        &config.river,
+        &pending.room_owner,
+        &pending.member_id,
+        pending.verifying_key.as_deref(),
+    )
+    .await;
+    let full = match target.class {
+        _ if target.ambiguous => return None,
+        BanTargetClass::Unknown => return None,
+        BanTargetClass::Provisional => false,
+        BanTargetClass::Full => true,
+    };
+    let banned = if full {
+        crate::river_action::fetch_full_member_banned_ids(&config.river, &pending.room_owner).await
+    } else {
+        crate::river_action::fetch_banned_ids(&config.river, &pending.room_owner).await
+    };
+    match banned {
+        Ok(banned) if banned.contains(&pending.member_id) => return None,
         Ok(_) => {}
         Err(error) => {
             tracing::warn!(
@@ -3732,40 +3761,47 @@ async fn release_stale_claim(
                 error = %format!("{error:#}"),
                 "could not read the ban list to check whether an earlier ban held; keeping the claim"
             );
-            return false;
+            return None;
         }
     }
-    if target.class == BanTargetClass::Full && !full_claim_is_stale(config, state, pending, target)
-    {
-        return false;
+    if full && !full_claim_is_stale(config, state, pending, &target) {
+        return None;
     }
-    match state.release_stale_claim(pending, Utc::now(), settle) {
+    Some(target)
+}
+
+/// Release a claim that `stale_claim_target` found stale. Returns it.
+fn release_stale_claim(state: &ModerationState, pending: &PendingBan) -> Option<PendingBan> {
+    match state.release_stale_claim(pending, Utc::now(), Duration::seconds(REBAN_SETTLE_SECONDS)) {
         Ok(Some(old)) => {
             tracing::error!(
                 member_id = %pending.member_id,
                 earlier_decision = %old.decision_id,
-                class = ?target.class,
                 "a banned member is back in the room and the ban is not on the list: the earlier ban did not hold; releasing the stale claim to ban again"
             );
-            true
+            Some(old)
         }
-        Ok(None) => false,
+        Ok(None) => None,
         Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "could not release a stale ban claim");
-            false
+            None
         }
     }
 }
 
-/// The full-member half of `release_stale_claim`, for a member who is in the
-/// room with no ban on the list: may their claim be released? Alarms when not.
+/// The full-member half of `stale_claim_target`, for a member who is in the
+/// room with no ban on the list: is their claim stale? Alarms when not.
 fn full_claim_is_stale(
     config: &Config,
     state: &ModerationState,
     pending: &PendingBan,
     target: &crate::river_action::BanTarget,
 ) -> bool {
-    let marker = pending.marker_id();
+    // The ban is recorded by full key, which a keyless message leaves to the roster.
+    let marker = target
+        .verifying_key
+        .as_deref()
+        .unwrap_or(pending.marker_id());
     let overridden = config
         .policy
         .banned_key_overrides
@@ -3783,15 +3819,20 @@ fn full_claim_is_stale(
     {
         return true;
     }
+    let why = if overridden {
+        "The key is in banned_key_overrides, so the bot does not ban them"
+    } else {
+        "The bot cannot tell whether someone let them in on purpose, so it does not ban them; if nobody did, ban them by hand"
+    };
     alarm_once(
         state,
         &pending.room_owner,
         &format!("returned:{marker}"),
         crate::alarm::AlarmKind::ReturnedMemberNotBanned,
         &format!(
-            "member {} (key {}) was banned before, is in the room again and is up for moderation again. The bot cannot tell whether someone let them back in on purpose, so it does not ban them; if nobody did, ban them by hand",
+            "the bot made a ban of member {} (key {}) before, but they are in the room with no ban listed, and are up for moderation again. {why}",
             pending.member_id,
-            pending.verifying_key.as_deref().unwrap_or("unknown"),
+            target.verifying_key.as_deref().unwrap_or("unknown"),
         ),
         Some(Duration::days(1)),
     );
@@ -4162,39 +4203,24 @@ async fn member_has_ban_claim(
 }
 
 /// Does a ban claim stand in the way of warning this author? As
-/// `member_has_ban_claim`, but a claim whose ban did not hold is released first
-/// (`release_stale_claim`): the warning can then be carried out.
+/// `member_has_ban_claim`, but a claim whose ban did not hold does not
+/// (`stale_claim_target`): the ban that follows the warning releases it.
 async fn ban_claim_stands(
     config: &Config,
     state: &ModerationState,
     message: &VerifiedMessage,
 ) -> Result<bool> {
-    let author_key = message.author_verifying_key.as_deref();
-    if !state.has_pending_ban(&message.room_owner, &message.author_id, author_key)? {
-        return Ok(false);
-    }
-    let target = crate::river_action::resolve_ban_target_by(
-        &config.river,
-        &message.room_owner,
-        &message.author_id,
-        author_key,
-    )
-    .await;
     let pending = PendingBan {
         room_owner: message.room_owner.clone(),
         member_id: message.author_id.clone(),
-        verifying_key: message
-            .author_verifying_key
-            .clone()
-            .or_else(|| target.verifying_key.clone()),
+        verifying_key: message.author_verifying_key.clone(),
         decision_id: format!("claim-check-{}", short_hash(&message.message_id)),
         created_at: Utc::now(),
     };
-    // A label listed under two keys, with no key given, names no one.
-    if pending.verifying_key.is_none() {
-        return Ok(true);
-    }
-    Ok(!release_stale_claim(config, state, &pending, &target).await)
+    Ok(state
+        .ban_claim(&pending.room_owner, &pending.member_id)?
+        .is_some()
+        && stale_claim_target(config, state, &pending).await.is_none())
 }
 
 /// At most this many members are re-banned per pass.
@@ -4207,13 +4233,13 @@ const MAX_REBANS_PER_SWEEP: usize = 10;
 /// Never bans a full member: someone let in again is the owner's decision, and
 /// the record of the key is cleared when the key shows up as a full member. The
 /// record is KEPT for a full member who is there on the membership that was banned
-/// (`on_the_banned_membership`): nobody decided that, and `release_stale_claim`
+/// (`on_the_banned_membership`): nobody decided that, and `stale_claim_target`
 /// needs it to ban them when they offend again. They are not banned on sight: on
 /// a full list that would only push off another ban.
 /// `policy.banned_key_overrides` clears a
 /// key by hand. The stale marker is released only after `REBAN_SETTLE_SECONDS`,
 /// and only when a fresh roster still lists the member and the room's ban list
-/// does not hold the ban (`release_stale_claim`).
+/// does not hold the ban (`stale_claim_target`).
 ///
 /// Returns false when it left a key undone (a ban limit, a claim still
 /// settling, a failed send or read, or more keys than `MAX_REBANS_PER_SWEEP`),
@@ -4494,6 +4520,17 @@ fn record_banned(
             "banned a member whose full key the roster did not supply; recorded by short id"
         );
     }
+    let full_member_inviter_key = if !provisional && invited_by_key.is_some() {
+        invited_by_key.clone()
+    } else {
+        state
+            .banned_key(&pending.room_owner, pending.marker_id())
+            .unwrap_or_else(|error| {
+                tracing::error!(error = %format!("{error:#}"), "could not read the earlier banned-key record");
+                None
+            })
+            .and_then(|earlier| earlier.banned_membership().map(str::to_string))
+    };
     let record = crate::state::BannedKeyRecord {
         room_owner: pending.room_owner.clone(),
         member_id: pending.member_id.clone(),
@@ -4504,6 +4541,7 @@ fn record_banned(
         invited_by,
         invited_by_key,
         cascade: false,
+        full_member_inviter_key,
     };
     match state.record_banned_key(&record) {
         Ok(()) => tracing::info!(
@@ -7503,8 +7541,8 @@ async fn enforce_impersonation_deadline(
             retry_or_give_up(config, state, &pending).await;
             return;
         }
-        // The marker is permanent, so no later deadline can ban this member
-        // either. Going quiet rather than clearing is what stops the next
+        // The claim stands (`stale_claim_target`), so a later deadline could not
+        // ban this member either. Going quiet rather than clearing is what stops the next
         // message from starting another warning that cannot be carried out.
         Ok(BanClaim::AlreadyPending) => {
             tracing::warn!(
@@ -13986,6 +14024,7 @@ mod tests {
             "asyncfnbegin_name_notice(",
             "asyncfnpost_name_notice(",
         );
+        assert!(begin.contains("ifban_claim_stands(config,state,message).await?{returnOk(false);}"));
         in_order(
             &begin,
             &[
@@ -16197,6 +16236,7 @@ esac
                         invited_by: None,
                         invited_by_key: None,
                         cascade: false,
+                        full_member_inviter_key: None,
                     })
                     .unwrap();
             })
@@ -17213,6 +17253,7 @@ esac
                     invited_by: Some("FULLAAAA".into()),
                     invited_by_key: Some("KEYFULLAAAA".into()),
                     cascade: false,
+                    full_member_inviter_key: None,
                 })
                 .unwrap();
             let mut decision = severe_decision(&rig, "FULLAAAA");
@@ -21483,9 +21524,13 @@ esac
         }
 
         fn set_bans(rig: &Rig, ids: &[&str]) {
+            set_bans_of(rig, ids, true);
+        }
+
+        fn set_bans_of(rig: &Rig, ids: &[&str], provisional: bool) {
             let json: Vec<_> = ids
                 .iter()
-                .map(|id| serde_json::json!({"banned_user_id": id, "provisional": true, "enforcement": "enforcing"}))
+                .map(|id| serde_json::json!({"banned_user_id": id, "provisional": provisional, "enforcement": "enforcing"}))
                 .collect();
             std::fs::write(
                 rig.control.join("bans.json"),
@@ -21524,6 +21569,7 @@ esac
                     invited_by: None,
                     invited_by_key: None,
                     cascade: false,
+                    full_member_inviter_key: None,
                 })
                 .unwrap();
         }
@@ -21784,6 +21830,7 @@ esac
                     invited_by: inviter.map(Into::into),
                     invited_by_key: inviter.map(|i| format!("KEY{i}")),
                     cascade: false,
+                    full_member_inviter_key: None,
                 })
                 .unwrap();
         }
@@ -21830,6 +21877,99 @@ esac
             seed_full_ban(&rig, "FULLAAAA", Some("INVITER1"), Duration::minutes(30));
             assert!(!offends_again(&rig).await);
             assert!(alarm_count(crate::alarm::AlarmKind::BanBudgetExhausted) > 0);
+            // The old claim is back, so that the next offence asks again who let
+            // them in. By then somebody else has.
+            let claim = rig.state.ban_claim(OWNER, "FULLAAAA").unwrap().unwrap();
+            assert_eq!(claim.decision_id, "seed-FULLAAAA");
+            rig.config.policy.bans_per_hour = 5;
+            set_members_invited(&rig, &[("FULLAAAA", false, Some("INVITER2"))]);
+            crate::river_action::forget_cached_roster(&rig.config.river, OWNER);
+            assert!(!offends_again(&rig).await);
+            assert_eq!(returned_alarms(), 1);
+        }
+
+        /// A ban of the key as a PROVISIONAL member does not keep a full member
+        /// out, and does not wipe out which membership was banned: after one, the
+        /// old invitation still leads to a ban.
+        #[tokio::test]
+        async fn a_provisional_ban_in_between_does_not_shield_a_full_member() {
+            let rig = rig(Vec::new());
+            seed_full_ban(&rig, "FULLAAAA", Some("INVITER1"), Duration::minutes(30));
+            set_members(&rig, &[("FULLAAAA", true)]);
+            sweep_once(&rig).await;
+            assert_eq!(rig.calls_matching("member ban").len(), 1);
+            let recorded = rig.state.banned_key(OWNER, "KEYFULLAAAA").unwrap().unwrap();
+            assert!(recorded.provisional, "{recorded:?}");
+            // Let that ban settle.
+            let mut claim = rig.state.ban_claim(OWNER, "FULLAAAA").unwrap().unwrap();
+            rig.state.release_claim_marker(&claim).unwrap();
+            claim.created_at -= Duration::minutes(10);
+            rig.state.mark_pending_ban(&claim).unwrap();
+
+            set_bans(&rig, &["FULLAAAA"]);
+            set_members_invited(&rig, &[("FULLAAAA", false, Some("INVITER1"))]);
+            sweep_once(&rig).await;
+            let decision = severe_decision(&rig, "FULLAAAA");
+            assert!(
+                enforce_severe_ban(&rig.config, &rig.state, &audit_log(&rig), &decision)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(rig.calls_matching("member ban").len(), 2);
+        }
+
+        /// The same listed provisional ban, but the key has only ever been banned
+        /// as a provisional member: someone invited them since. Alarmed, not silent.
+        #[tokio::test]
+        async fn a_banned_newcomer_invited_since_is_alarmed_while_the_ban_is_listed() {
+            let rig = rig(Vec::new());
+            seed_banned(&rig, "FULLAAAA", Duration::minutes(30));
+            set_bans(&rig, &["FULLAAAA"]);
+            set_members_invited(&rig, &[("FULLAAAA", false, Some("INVITER1"))]);
+            assert!(!offends_again(&rig).await);
+            assert_eq!(returned_alarms(), 1);
+        }
+
+        /// Who invited them is read from the same fresh roster as their presence:
+        /// a cached one from before they came back, or from before somebody else let
+        /// them in, decides nothing. Nor does one that could not be read.
+        #[tokio::test]
+        async fn a_return_is_judged_by_a_fresh_roster() {
+            let away = ("OTHERAAA", Some("INVITER2"));
+            for (cached, now, banned) in [
+                (away, "INVITER1", true),
+                (("FULLAAAA", Some("INVITER1")), "INVITER2", false),
+            ] {
+                let rig = rig(Vec::new());
+                seed_full_ban(&rig, "FULLAAAA", Some("INVITER1"), Duration::minutes(30));
+                crate::river_action::hold_cached_roster_for_tests(&rig.config.river, OWNER);
+                set_members_invited(&rig, &[(cached.0, false, cached.1)]);
+                fetch_roster(&rig.config.river, OWNER).await.unwrap();
+                set_members_invited(&rig, &[("FULLAAAA", false, Some(now))]);
+                let mut decision = severe_decision(&rig, "FULLAAAA");
+                decision.trigger.author_verifying_key = Some("KEYFULLAAAA".into());
+                let done = enforce_severe_ban(&rig.config, &rig.state, &audit_log(&rig), &decision)
+                    .await
+                    .unwrap();
+                assert_eq!(done, banned, "{now}");
+                assert_eq!(returned_alarms(), u64::from(!banned), "{now}");
+                if banned {
+                    let recorded = rig.state.banned_key(OWNER, "KEYFULLAAAA").unwrap().unwrap();
+                    assert_eq!(recorded.banned_membership(), Some("KEYINVITER1"));
+                }
+            }
+            // One failed read, then a good one that names another inviter.
+            let rig = rig(Vec::new());
+            set_members_invited(&rig, &[("FULLAAAA", false, Some("INVITER2"))]);
+            seed_full_ban(&rig, "FULLAAAA", Some("INVITER1"), Duration::minutes(30));
+            std::fs::write(rig.control.join("members_fail"), "1").unwrap();
+            let decision = severe_decision(&rig, "FULLAAAA");
+            assert!(
+                !enforce_severe_ban(&rig.config, &rig.state, &audit_log(&rig), &decision)
+                    .await
+                    .unwrap()
+            );
+            assert!(rig.calls_matching("member ban").is_empty());
         }
 
         /// Someone may have let these in on purpose: no ban, and an alarm, once a
@@ -21895,7 +22035,7 @@ esac
                 };
                 set_members_invited(&rig, &[(member, false, Some("INVITER2"))]);
                 if case == "listed" {
-                    set_bans(&rig, &["FULLAAAA"]);
+                    set_bans_of(&rig, &["FULLAAAA"], false);
                 }
                 if case == "unreadable" {
                     std::fs::write(rig.control.join("bans_fail"), "9").unwrap();
@@ -21920,7 +22060,7 @@ esac
                     let rig = rig(Vec::new());
                     set_members_invited(&rig, &[("FULLAAAA", false, Some(inviter))]);
                     if listed {
-                        set_bans(&rig, &["FULLAAAA"]);
+                        set_bans_of(&rig, &["FULLAAAA"], false);
                     }
                     let mut message = future_message(Duration::zero());
                     message.author_id = "FULLAAAA".into();
@@ -21936,6 +22076,8 @@ esac
                         stands,
                         "{inviter} {listed} {author_key:?}"
                     );
+                    let claim = rig.state.ban_claim(OWNER, "FULLAAAA").unwrap();
+                    assert!(claim.is_some(), "asking releases nothing");
                 }
             }
         }
