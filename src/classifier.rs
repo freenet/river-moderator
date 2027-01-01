@@ -194,8 +194,12 @@ fn label_is_human_moderator(member_id: &str, input: &PayloadInput<'_>) -> bool {
             .any(|member| member == member_id)
 }
 
-/// Construct a bounded request. Oldest context is removed until the serialized
-/// payload fits; the target is never truncated or silently modified.
+/// Construct the model's view of a message. Oldest context is removed until the
+/// serialized payload fits `max_bytes`. The target is never truncated, modified
+/// or refused: `max_bytes` limits context only, and the target's own size is
+/// already bounded by `audit.max_message_bytes`. What JSON escaping adds to the
+/// target is not counted, so a message that escapes badly keeps the context a
+/// plain message of the same length would have.
 pub fn build_payload(input: PayloadInput<'_>, max_bytes: usize) -> Result<Vec<u8>> {
     let mut aliases = HashMap::<String, String>::new();
     aliases.insert(input.target.author_id.clone(), "target".into());
@@ -273,13 +277,13 @@ pub fn build_payload(input: PayloadInput<'_>, max_bytes: usize) -> Result<Vec<u8
         },
     };
 
+    let content = &payload.untrusted_data.target_message.content;
+    let escaping = serde_json::to_vec(content)?.len() - content.len();
+    let max_bytes = max_bytes.saturating_add(escaping);
     loop {
         let encoded = serde_json::to_vec(&payload)?;
-        if encoded.len() <= max_bytes {
+        if encoded.len() <= max_bytes || payload.untrusted_data.context.is_empty() {
             return Ok(encoded);
-        }
-        if payload.untrusted_data.context.is_empty() {
-            anyhow::bail!("target and fixed policy exceed maximum classifier payload size");
         }
         payload.untrusted_data.context.remove(0);
     }
@@ -1361,6 +1365,51 @@ mod tests {
         .unwrap();
         let payload: ClassifierPayload = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(payload.active_warning.unwrap().category, "nsfw");
+    }
+
+    /// The judged message is sent whole whatever the limit, and keeps the same
+    /// context whether or not its characters need escaping.
+    #[test]
+    fn escaping_costs_a_message_neither_its_text_nor_its_context() {
+        let context: Vec<_> = (0..20)
+            .map(|index| message(&format!("c{index}"), "other", &"x".repeat(100), index))
+            .collect();
+        let payload_for = |content: &str, limit: usize| -> ClassifierPayload {
+            let target = message("m", "target", content, 0);
+            let encoded = build_payload(
+                PayloadInput {
+                    room_topic: "Freenet",
+                    target: &target,
+                    context: &context,
+                    signals: temporal_signals(&target, &context),
+                    tenure: &tenure(&target),
+                    is_deputy: false,
+                    active_warning: None,
+                    moderator_member_ids: &[],
+                    service_member_ids: &[],
+                    moderator_member_keys: &[],
+                    service_member_keys: &[],
+                    ambiguous_labels: &Default::default(),
+                    join_name_candidate: false,
+                    nickname_flag: None,
+                },
+                limit,
+            )
+            .unwrap();
+            serde_json::from_slice(&encoded).unwrap()
+        };
+        let plain = payload_for(&"x".repeat(3_000), 6_000);
+        let kept = plain.untrusted_data.context.len();
+        assert!((1..20).contains(&kept), "the limit trims some: {kept}");
+        for text in ["\"", "\n", "\u{1}"] {
+            let content = text.repeat(3_000);
+            let data = payload_for(&content, 6_000).untrusted_data;
+            assert_eq!(data.target_message.content, content);
+            assert_eq!(data.context.len(), kept, "{text:?}");
+            let data = payload_for(&content, 0).untrusted_data;
+            assert_eq!(data.target_message.content, content);
+            assert!(data.context.is_empty(), "{text:?}");
+        }
     }
 
     #[test]

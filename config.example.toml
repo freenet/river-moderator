@@ -57,7 +57,9 @@ verifier_name = "gpt-5.6-sol"
 api_key_file = "/run/credentials/river-moderator.service/openai_api_key"
 request_timeout_seconds = 45
 max_response_bytes = 65536
-# Request serialization is bounded before the budget reservation.
+# Earlier messages are added as context until a request reaches this size (6000
+# of it is the fixed part). The judged message itself is always sent whole, even
+# if that makes the request larger; the budget reservation covers the real size.
 max_input_bytes = 12000
 # Reasoning tokens count toward this cap on OpenAI reasoning models. A reply
 # that hits it comes back "incomplete", which fails the call, and a failed
