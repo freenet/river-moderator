@@ -5,6 +5,10 @@ cap, a timeout, a 5xx, a 429), the service applies a few zero-cost rules to a
 PROVISIONAL (proof-of-work) author. Full members, deputies, protected and
 service ids are never touched.
 
+The rules run on an author's own messages as they arrive, never on a spam
+report: a report whose review fails raises the usual alarm and is recorded as
+not reviewed, and the reported member is left alone.
+
 ## Rules
 
 - **Burst:** 4 messages in 10 seconds when the budget is spent; 6 when the model

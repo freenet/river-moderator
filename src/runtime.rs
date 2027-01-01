@@ -2653,7 +2653,11 @@ async fn process_message(
         },
         payload_limit as usize,
     )?;
-    let classifier_request_id = request_id("classifier", &message);
+    let report_message_id = is_report.then_some(incoming_message.message_id.as_str());
+    // The reporter's hourly allowance pays for a report, so reports cannot use
+    // up the reported member's. For any other message the two are the same.
+    let charged_to = incoming_message.author_id.as_str();
+    let classifier_request_id = request_id("classifier", &message, report_message_id);
     let budget_report = budgets.status_all(Utc::now())?;
     let fallback = NewcomerFallback {
         config: &config,
@@ -2667,6 +2671,7 @@ async fn process_message(
         budget: budget_report,
         name_is_protected_identity: nickname_flag == Some(NameFlag::ProtectedIdentity.wire()),
         first_opinion: None,
+        report_message_id,
     };
     let classifier_call = match metered_classify(
         &config,
@@ -2675,6 +2680,7 @@ async fn process_message(
         ModelCallSpec {
             payload: &payload,
             author_id: &message.author_id,
+            charged_to,
             request_id: &classifier_request_id,
             pass: ModelPass::Classifier,
             role: ModelRole::Classifier,
@@ -2687,6 +2693,14 @@ async fn process_message(
         Ok(call) => call,
         // The newcomer could not be classified (budget spent, or any other
         // failure of the call): not silence, see `NewcomerFallback`.
+        Err(error) if is_duplicate_request(&error) => {
+            tracing::info!(
+                member_id = %message.author_id,
+                is_report,
+                "already asked the model about this; not asking again"
+            );
+            return Ok(());
+        }
         Err(error) => {
             on_model_failure(&fallback, &error, true).await;
             if model_lane == BudgetLane::Newcomer && is_cap_denial(&error) {
@@ -2716,7 +2730,7 @@ async fn process_message(
     let mut keep_first_pass = false;
     let mut full_member_ban_reduced = false;
     let (verifier, verifier_latency_ms, verifier_cost_microusd) = if first.action.is_public() {
-        let verifier_request_id = request_id("verifier", &message);
+        let verifier_request_id = request_id("verifier", &message, report_message_id);
         let mut attempt = metered_classify(
             &config,
             &budgets,
@@ -2724,6 +2738,7 @@ async fn process_message(
             ModelCallSpec {
                 payload: &payload,
                 author_id: &message.author_id,
+                charged_to,
                 request_id: &verifier_request_id,
                 pass: ModelPass::SecondOpinion,
                 role: ModelRole::Verifier,
@@ -2754,7 +2769,7 @@ async fn process_message(
                 retry_output_tokens = retry_tokens,
                 "second opinion on a severe first pass was unusable; retrying once with a larger output budget"
             );
-            let retry_request_id = request_id("verifier-retry", &message);
+            let retry_request_id = request_id("verifier-retry", &message, report_message_id);
             attempt = metered_classify(
                 &config,
                 &budgets,
@@ -2762,6 +2777,7 @@ async fn process_message(
                 ModelCallSpec {
                     payload: &payload,
                     author_id: &message.author_id,
+                    charged_to,
                     request_id: &retry_request_id,
                     pass: ModelPass::SecondOpinion,
                     role: ModelRole::Verifier,
@@ -3008,6 +3024,7 @@ async fn process_message(
         decided_action: decided.action,
         classified_content_hash: message.content_hash(),
         second_opinion_note,
+        report_message_id: report_message_id.map(str::to_owned),
     };
     audits.decisions.append(
         &record,
@@ -4636,12 +4653,19 @@ fn ban_record(
                     .unwrap_or("missing-verifier")
             ),
             prompt_version: format!("{POLICY_VERSION}+{}", crate::room_policy::prompt_hash()),
-            classifier_request_id: request_id("classifier", &decision.trigger),
+            classifier_request_id: request_id(
+                "classifier",
+                &decision.trigger,
+                decision.report_message_id.as_deref(),
+            ),
             classifier: decision.classifier.clone(),
-            verifier_request_id: decision
-                .verifier
-                .as_ref()
-                .map(|_| request_id("verifier", &decision.trigger)),
+            verifier_request_id: decision.verifier.as_ref().map(|_| {
+                request_id(
+                    "verifier",
+                    &decision.trigger,
+                    decision.report_message_id.as_deref(),
+                )
+            }),
             verifier: decision.verifier.clone(),
             reserved_microusd: decision
                 .classifier_cost_microusd
@@ -4719,6 +4743,7 @@ fn report_abuse_decision(
         decided_action: Action::Ban,
         classified_content_hash: message.content_hash(),
         second_opinion_note: None,
+        report_message_id: None,
     }
 }
 
@@ -5606,19 +5631,10 @@ async fn handle_due(
     //
     // EmbeddedImage and LeakedInvitation stay on the LOCAL-state
     // check deliberately -- do NOT widen this to a blanket `_` arm.
-    // `message_is_present_live` lists only the newest `--limit 100`
-    // messages by claimed timestamp (river/cli's `message list` sorts
-    // on `message.time` and truncates). A FutureTimestamp offence's
-    // claimed time is itself set artificially ahead, so it always
-    // sorts newest and can never scroll past that limit -- the
-    // precondition the live check's safety argument depends on. An
-    // EmbeddedImage/LeakedInvitation offence carries an ORDINARY
-    // timestamp: in a busy room it can genuinely scroll past 100
-    // messages within its grace window, which would make the live
-    // check report "not present" for a violation that is very much
-    // still there, silently clearing enforcement and letting a real
-    // offender (e.g. someone who leaked a real invitation keypair)
-    // off without a ban. Local state has no such truncation.
+    // For these two an edit that removes the image or the link is
+    // compliance, and the local check sees it (it compares the content
+    // hash). `message_is_present_live` matches by message ID only, so
+    // it would ban a member who had edited the offence away.
     let presence = match (&pending.reason, pending.reaction_emoji.as_deref()) {
         (SelfDeleteReason::BadReaction, Some(emoji)) => reaction_is_present(
             &config.river,
@@ -8157,6 +8173,7 @@ fn kept_name_decision(
         decided_action: Action::Ban,
         classified_content_hash: message.content_hash(),
         second_opinion_note: None,
+        report_message_id: None,
     }
 }
 
@@ -8920,6 +8937,17 @@ struct NewcomerFallback<'a> {
     name_is_protected_identity: bool,
     /// Set only when the second opinion failed after the first one worked.
     first_opinion: Option<FirstOpinion>,
+    /// Set when `message` is being looked at because of this report.
+    report_message_id: Option<&'a str>,
+}
+
+/// The same question was already put to the model. Nothing failed, so it is
+/// neither an outage nor a reason to fall back on other rules.
+fn is_duplicate_request(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<crate::budget::BudgetDenied>(),
+        Some(crate::budget::BudgetDenied::DuplicateRequest)
+    )
 }
 
 /// A model call failed with `error`. An outage (anything but a budget refusal)
@@ -8938,6 +8966,9 @@ async fn on_model_failure(
 ) -> FallbackOutcome {
     use crate::budget::BudgetDenied;
     use crate::newcomer_fallback::Cause;
+    if is_duplicate_request(error) {
+        return FallbackOutcome::default();
+    }
     let (cause, text) = match error.downcast_ref::<BudgetDenied>() {
         // Money is spent: that says nothing about the newcomer.
         Some(denied @ (BudgetDenied::DailySpend | BudgetDenied::MonthlySpend)) => (
@@ -8992,6 +9023,25 @@ impl NewcomerFallback<'_> {
         record_unscreened: bool,
     ) -> FallbackOutcome {
         use crate::newcomer_fallback::{fallback_reason, FallbackInput};
+        // The rules stand in for a judgment an author's message never got, and
+        // ran (or were not needed) when it arrived. A report brings them no new
+        // evidence, and the model may have cleared the message since.
+        if self.report_message_id.is_some() {
+            let recorded = record_unscreened
+                && self
+                    .record(
+                        Action::Allow,
+                        Category::None,
+                        format!(
+                            "Report not reviewed by the model ({cause_text}); the newcomer fallback does not act on reports."
+                        ),
+                    )
+                    .is_some();
+            return FallbackOutcome {
+                removed: false,
+                recorded,
+            };
+        }
         let reason = fallback_reason(
             &FallbackInput {
                 counts: self.counts,
@@ -9265,6 +9315,7 @@ impl NewcomerFallback<'_> {
             decided_action: action,
             classified_content_hash: message.content_hash(),
             second_opinion_note: None,
+            report_message_id: self.report_message_id.map(str::to_owned),
         };
         match self.audits.decisions.append(
             &record,
@@ -9366,9 +9417,14 @@ pub fn reconcile(
     Ok(actual)
 }
 
-fn request_id(pass: &str, message: &VerifiedMessage) -> String {
+/// The budget ledger refuses an id it has seen, so this decides what counts as
+/// the same question. A report (`report`: its message id) asks again about a
+/// message that was usually judged when it arrived, so it has ids of its own;
+/// the same report delivered twice does not.
+fn request_id(pass: &str, message: &VerifiedMessage, report: Option<&str>) -> String {
+    let report = report.map_or_else(String::new, |id| format!(":report:{id}"));
     short_hash(&format!(
-        "{pass}:{}:{}:{}",
+        "{pass}:{}:{}:{}{report}",
         message.room_owner,
         message.message_id,
         message.content_hash()
@@ -9386,7 +9442,10 @@ fn duration_ms(duration: std::time::Duration) -> u64 {
 /// What to ask the model, and under whose budget.
 struct ModelCallSpec<'a> {
     payload: &'a [u8],
+    /// Who wrote the message being judged.
     author_id: &'a str,
+    /// Whose hourly request allowance the call counts against.
+    charged_to: &'a str,
     request_id: &'a str,
     pass: ModelPass,
     role: ModelRole,
@@ -9438,6 +9497,7 @@ async fn metered_classify(
     let ModelCallSpec {
         payload,
         author_id,
+        charged_to,
         request_id,
         pass,
         role,
@@ -9449,7 +9509,7 @@ async fn metered_classify(
         config,
         budgets,
         request_id,
-        author_id,
+        charged_to,
         payload.len(),
         role,
         max_output_tokens,
@@ -11735,11 +11795,9 @@ mod tests {
         // for as long as the loop's own reservation state persists.
         //
         // EmbeddedImage/LeakedInvitation deliberately keep the LOCAL check
-        // (see the production code's own comment on this match) -- the live
-        // check's `--limit 100` truncation is safe only for a message whose
-        // claimed timestamp always sorts newest, which is true by
-        // construction for FutureTimestamp and NOT true for those two
-        // reasons. So this pin asserts exact PER-ARM routing rather than a
+        // (see the production code's own comment on this match): the live
+        // check matches by message ID only, so it cannot see that an offence
+        // was edited away. So this pin asserts exact PER-ARM routing rather than a
         // blanket "local cache never appears in this function" claim, which
         // would wrongly fail now that the local check legitimately remains
         // for two of the three message-based reasons.
@@ -11759,10 +11817,8 @@ mod tests {
                  &pending.member_id,&pending.target_content_hash,)"
             ),
             "EmbeddedImage and LeakedInvitation must keep the local-state presence check -- \
-             the live check's --limit 100 truncation is unsafe for a message whose claimed \
-             timestamp is ordinary rather than artificially future-dated, since it can \
-             genuinely scroll past the limit in a busy room and falsely read as deleted, \
-             letting a real offender (e.g. a leaked invitation) escape without a ban"
+             the live check matches by message ID only, so it would ban a member who had \
+             edited the image or the invitation away"
         );
         // `still_present` gates retract-vs-escalate below (`Ok(present) =>
         // present`, then `if !still_present { retract } else { escalate }`).
@@ -17548,6 +17604,7 @@ esac
                     budget: Default::default(),
                     name_is_protected_identity: protected_name,
                     first_opinion: None,
+                    report_message_id: None,
                 };
                 on_model_failure(&fallback, &error, record_unscreened)
                     .await
@@ -17706,6 +17763,21 @@ esac
                 f.fail("PROVCCCC", counts(9, 9, 0), false, spent(), true)
                     .await
             );
+        }
+
+        /// A question already put to the model is not a failure: no alarm, no
+        /// record, no rules.
+        #[tokio::test]
+        async fn a_duplicate_request_is_not_an_outage() {
+            let _alarms = crate::alarm::scoped();
+            let mut f = FallbackRig::new(&[("PROVAAAA", true)]);
+            let duplicate = anyhow::Error::new(crate::budget::BudgetDenied::DuplicateRequest);
+            assert!(
+                !f.fail("PROVAAAA", counts(9, 9, 0), false, duplicate, true)
+                    .await
+            );
+            assert!(f.decisions().is_empty() && f.bans().is_empty());
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::ModelCallFailing), 0);
         }
 
         // ---- through the real entry point -------------------------------
@@ -18395,6 +18467,117 @@ esac
             assert_eq!(rows.len(), 1);
             assert!(!rows[0].clean);
             assert_eq!(rows[0].message_id, "OLDTIMER-0-1");
+        }
+
+        impl Live {
+            /// Six quick messages by one newcomer, each cleared by the model:
+            /// enough for the burst rule, had the model not answered.
+            async fn cleared_burst(&self) {
+                for n in 0..6 {
+                    self.send("PROVAAAA", n, &plain(n), n as i64, n as i64)
+                        .await;
+                }
+                assert_eq!(model_requests(self), 6);
+                assert_eq!(self.bans(), 0);
+            }
+
+            fn negative_reports(&self, reporter: &str) -> usize {
+                self.state
+                    .recent_negative_reports(
+                        OWNER,
+                        reporter,
+                        self.base,
+                        self.base + Duration::seconds(100),
+                    )
+                    .unwrap()
+            }
+        }
+
+        const BURST_MEMBERS: &[(&str, bool)] = &[("PROVAAAA", true), ("REPORTER", true)];
+
+        /// A report is a new question about the message, so the model is asked
+        /// again and the report's outcome counts for the reporter. The same
+        /// report delivered twice is one question.
+        #[tokio::test]
+        async fn a_report_on_a_judged_message_is_reviewed_once_per_report() {
+            let _alarms = crate::alarm::scoped();
+            let live = Live::scripted(BURST_MEMBERS, &["allow:none"; 9]).await;
+            live.cleared_burst().await;
+            for _ in 0..2 {
+                live.send_report("REPORTER", "PROVAAAA-5-5", "PROVAAAA")
+                    .await;
+                assert_eq!(model_requests(&live), 7);
+                assert_eq!(live.negative_reports("REPORTER"), 1);
+            }
+            live.send_report("OLDTIMER", "PROVAAAA-5-5", "PROVAAAA")
+                .await;
+            assert_eq!(model_requests(&live), 8);
+            assert_eq!(live.negative_reports("OLDTIMER"), 1);
+            assert_eq!(live.bans(), 0);
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::ModelCallFailing), 0);
+        }
+
+        /// The newcomer rules run on the author's own messages as they arrive.
+        /// A report whose review fails must not run them again on a message the
+        /// model already cleared.
+        #[tokio::test]
+        async fn a_report_that_cannot_be_reviewed_removes_nobody() {
+            let _alarms = crate::alarm::scoped();
+            let live = Live::scripted(BURST_MEMBERS, &["allow:none"; 6]).await;
+            live.cleared_burst().await;
+            live.send_report("REPORTER", "PROVAAAA-5-5", "PROVAAAA")
+                .await;
+            assert_eq!(model_requests(&live), 7, "the review was attempted");
+            assert_eq!(live.bans(), 0);
+            assert_eq!(live.ban_records("PROVAAAA"), 0);
+            assert_eq!(live.negative_reports("REPORTER"), 0);
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::ModelCallFailing), 1);
+            let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
+            let last = decisions.last().unwrap();
+            assert_eq!(last["decided_action"], "allow");
+            let reason = last["classifier"]["reason"].as_str().unwrap();
+            assert!(reason.contains("Report not reviewed"), "{reason}");
+        }
+
+        /// The reporter's hourly allowance pays for a report, so reports cannot
+        /// use up the reported member's.
+        #[tokio::test]
+        async fn a_report_is_charged_to_the_reporter() {
+            let mut live = Live::scripted(BURST_MEMBERS, &["allow:none"; 4]).await;
+            live.tweak(|config| config.limits.requests_per_author_hour = 1);
+            live.send("OLDTIMER", 0, ORDINARY, 1, 1).await;
+            live.send("OLDTIMER", 1, ORDINARY, 30, 30).await;
+            assert_eq!(model_requests(&live), 0);
+            live.send_report("REPORTER", "OLDTIMER-0-1", "OLDTIMER")
+                .await;
+            live.send_report("PROVAAAA", "OLDTIMER-1-30", "OLDTIMER")
+                .await;
+            assert_eq!(model_requests(&live), 2);
+        }
+
+        /// A ban that came from a report names the model requests made for that
+        /// report, not those of the message's first judgment.
+        #[tokio::test]
+        async fn a_ban_on_a_report_names_the_reports_model_requests() {
+            let live =
+                Live::scripted(BURST_MEMBERS, &["allow:none", "ban:abuse", "ban:abuse"]).await;
+            live.send("PROVAAAA", 0, ORDINARY, 1, 1).await;
+            live.send_report("REPORTER", "PROVAAAA-0-1", "PROVAAAA")
+                .await;
+            assert_eq!(live.bans(), 1);
+            let bans = lines(&live._dir.path().join("ban-audit.jsonl"));
+            let ban = bans.last().unwrap();
+            let target: VerifiedMessage = serde_json::from_value(ban["trigger"].clone()).unwrap();
+            for pass in ["classifier", "verifier"] {
+                let id = ban["model"][format!("{pass}_request_id")].as_str().unwrap();
+                assert_ne!(id, request_id(pass, &target, None));
+                // The ledger knows it, so it is the id the call was made under.
+                assert!(matches!(
+                    live.budgets
+                        .reserve(id, "X", 1, Utc::now(), &live.config.limits),
+                    Err(crate::budget::BudgetDenied::DuplicateRequest)
+                ));
+            }
         }
 
         /// The flagged-link deadline ban goes through the same sponsored-member

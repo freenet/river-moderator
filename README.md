@@ -313,4 +313,6 @@ common unsolicited-contact lures also trigger review. Five reports from one
 member within sixty seconds are treated as report flooding and enter the same
 guarded ban path. Only reports whose targets were adjudicated as non-spam count
 toward that threshold; reports of confirmed spam, scams, phishing, or flooding
-do not punish the reporter.
+do not punish the reporter. Each report is reviewed once, even when its target was
+already judged, and counts against the reporter's hourly request limit, not the
+reported member's.
