@@ -1272,10 +1272,11 @@ pub struct PolicyConfig {
     pub ban_global_interval_seconds: u64,
     pub bans_per_hour: u64,
     pub bans_per_day: u64,
-    /// Bans of PROVISIONAL (proof-of-work admitted) members have their own
-    /// budget, counted only against each other, with no spacing between bans.
-    /// `bans_per_hour`, `bans_per_day` and
-    /// `ban_global_interval_seconds` keep governing full members.
+    /// Bans of newcomers have their own budget, counted only against each other,
+    /// with no spacing between bans: PROVISIONAL (proof-of-work admitted)
+    /// members, recently sponsored ones, and accounts the bot first saw less
+    /// than a day ago (`runtime::claim_for_target`). `bans_per_hour`,
+    /// `bans_per_day` and `ban_global_interval_seconds` govern everyone else.
     #[serde(default = "default_provisional_bans_per_hour")]
     pub provisional_bans_per_hour: u64,
     #[serde(default = "default_provisional_bans_per_day")]

@@ -136,8 +136,9 @@ max_ban_descendants = 0
 ban_global_interval_seconds = 60
 bans_per_hour = 5
 bans_per_day = 20
-# Bans of provisional (proof-of-work admitted) members have their own budget
-# and no spacing between bans; the three keys above govern full members only.
+# Bans of provisional (proof-of-work admitted) members, and of any member the
+# bot first saw less than a day ago, have their own budget and no spacing between
+# bans; the three keys above govern established members only.
 provisional_bans_per_hour = 30
 provisional_bans_per_day = 240
 # A provisional member's message dated further ahead than this is banned at once.

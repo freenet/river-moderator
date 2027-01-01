@@ -230,7 +230,13 @@ pub struct WarnedKeyRecord {
 pub enum BanClaim {
     Claimed,
     AlreadyPending,
+    /// The hourly, daily or per-key cap is reached.
     RateLimited,
+    /// Only the spacing between full-member bans stands in the way: the same
+    /// claim can succeed from `retry_at` on. Nothing was recorded.
+    Spaced {
+        retry_at: DateTime<Utc>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -690,8 +696,9 @@ fn default_self_delete_reason() -> SelfDeleteReason {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ActionLimitRecord {
     last_action_at: DateTime<Utc>,
-    /// The ban was of a provisional (open-admission) member and counts against
-    /// the separate provisional budget. Absent in records written before that
+    /// The ban counts against the separate provisional budget: its target was a
+    /// provisional (open-admission) member, a recently sponsored one, or an
+    /// account less than a day old. Absent in records written before that
     /// budget existed, which were all full-member bans.
     #[serde(default)]
     provisional: bool,
@@ -2322,6 +2329,11 @@ impl ModerationState {
         Ok(latest)
     }
 
+    /// The member registry kept in this same database.
+    pub fn members(&self) -> Result<crate::membership::MemberRegistry> {
+        crate::membership::MemberRegistry::from_database(self.database.clone())
+    }
+
     pub fn mark_pending_ban(&self, pending: &PendingBan) -> Result<()> {
         let key = member_key(&pending.room_owner, pending.marker_id());
         let encoded = serde_json::to_vec(pending)?;
@@ -2351,8 +2363,9 @@ impl ModerationState {
     /// Persist the no-retry marker and consume the rate-limit slot in one
     /// transaction before any external River I/O.
     ///
-    /// Full-member bans only: provisional bans are neither counted here nor
-    /// limited by these figures. See `claim_provisional_ban`.
+    /// Bans of established full members only: bans on the provisional budget are
+    /// neither counted here nor limited by these figures. See
+    /// `claim_provisional_ban`.
     pub fn claim_ban(
         &self,
         pending: &PendingBan,
@@ -2364,10 +2377,10 @@ impl ModerationState {
         self.claim_ban_in(pending, now, global_interval, per_hour, per_day, false)
     }
 
-    /// As `claim_ban` for a provisional (open-admission) member: its own hourly
-    /// and daily budget, counted only against other provisional bans, and no
-    /// spacing between bans, so a burst of spammers admitted by proof of work
-    /// can be removed as fast as they appear.
+    /// As `claim_ban` for a newcomer (who counts as one is decided by
+    /// `runtime::claim_for_target`): its own hourly and daily budget, counted
+    /// only against other bans on this budget, and no spacing between bans, so a
+    /// burst of new spam accounts can be removed as fast as they appear.
     pub fn claim_provisional_ban(
         &self,
         pending: &PendingBan,
@@ -2440,11 +2453,13 @@ impl ModerationState {
             );
             return Ok(BanClaim::RateLimited);
         }
-        if latest.is_some_and(|last| last > now - global_interval)
-            || hour_count >= per_hour
-            || day_count >= per_day
-        {
+        if hour_count >= per_hour || day_count >= per_day {
             return Ok(BanClaim::RateLimited);
+        }
+        if let Some(last) = latest.filter(|last| *last > now - global_interval) {
+            return Ok(BanClaim::Spaced {
+                retry_at: last + global_interval,
+            });
         }
 
         let pending_encoded = serde_json::to_vec(pending)?;
@@ -6561,7 +6576,9 @@ mod tests {
                     20,
                 )
                 .unwrap(),
-            BanClaim::RateLimited
+            BanClaim::Spaced {
+                retry_at: at(1) + Duration::seconds(60)
+            }
         );
         drop(state);
         let state = ModerationState::open(&path).unwrap();
@@ -6577,6 +6594,36 @@ mod tests {
                 .unwrap(),
             BanClaim::AlreadyPending
         );
+    }
+
+    /// A spent hourly or daily cap is reported as such even when the spacing
+    /// would refuse too: waiting a minute would not help.
+    #[test]
+    fn a_spent_cap_outranks_the_spacing() {
+        for (per_hour, per_day) in [(1, 20), (5, 1)] {
+            let dir = tempdir().unwrap();
+            let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+            let claim = |member: &str, second| {
+                let pending = PendingBan {
+                    verifying_key: None,
+                    room_owner: "room".into(),
+                    member_id: member.into(),
+                    decision_id: format!("d-{member}"),
+                    created_at: at(second),
+                };
+                state
+                    .claim_ban(
+                        &pending,
+                        at(second),
+                        Duration::seconds(60),
+                        per_hour,
+                        per_day,
+                    )
+                    .unwrap()
+            };
+            assert_eq!(claim("a", 1), BanClaim::Claimed);
+            assert_eq!(claim("b", 2), BanClaim::RateLimited);
+        }
     }
 
     #[test]
@@ -6630,7 +6677,9 @@ mod tests {
                     20
                 )
                 .unwrap(),
-            BanClaim::RateLimited
+            BanClaim::Spaced {
+                retry_at: at(3) + Duration::seconds(60)
+            }
         );
         // ... and a full-member ban does not eat provisional budget.
         let later = at(1) + Duration::hours(1) + Duration::seconds(10);
