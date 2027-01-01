@@ -783,7 +783,7 @@ The trusted action path:
 3. rejects protected identities, the Room Owner, its own identities, and ambiguous short IDs;
 4. fetches fresh room state before acting;
 5. recomputes authorization and the complete ban removal set;
-6. enforces independent warning and ban rate limits (a ban of an account the bot first saw less than 24 hours ago uses the larger provisional budget: a wave of new spam accounts is removed quickly, at the cost that up to that budget of newcomers could be removed by mistake before the limit stops it; age is counted by full key from the bot's own first observation, and an account of unknown age keeps the stricter limits);
+6. enforces independent warning and ban rate limits (a ban of an account the bot first saw less than 24 hours ago uses the larger provisional budget: a wave of new spam accounts is removed quickly, at the cost that up to that budget of newcomers could be removed by mistake before the limit stops it; age is counted by full key from the first message the bot recorded, so a member who was silent until then counts as new, and an account with no record keeps the stricter limits);
 7. uses fixed, operator-reviewed warning text; and
 8. records an idempotency key before submitting an action.
 
@@ -869,8 +869,9 @@ Residual risks, stated plainly:
   river#1149, when the alert sees no inviters; display only, the alert makes no
   trust decision). The sponsor identity is excluded by design.
 - **Bans of sponsored members use the provisional ban budget for
-  `sponsored_fast_budget_days` and land on the room's capped member ban list.**
-  A farm of sponsored sockpuppets banned at that rate could push older bans off
+  `sponsored_fast_budget_days`, as do bans of full members in their first 24
+  hours, and both land on the room's capped member ban list.**
+  A farm of sockpuppets banned at that rate could push older bans off
   the list. Headroom for member bans is not part of this change.
 - **A sponsorship whose outcome is unknown** (timeout, unparseable reply) keeps
   its record; if the member is still provisional an hour later the record is

@@ -274,8 +274,9 @@ contract-key lookup answered for the room it asked about, rechecks the exact
 member ID and triggering message, refuses deputies
 and members with descendants (except a member the bot sponsored itself), protects configured service/operator IDs, and
 applies persistent ban caps. An established member's ban counts against
-`bans_per_hour` and `bans_per_day`, and waits its turn when another was made
-less than `ban_global_interval_seconds` ago. A provisional member's ban, or that
+`bans_per_hour` and `bans_per_day`, and a ban over a judged message or a report
+flood waits its turn when another was made less than
+`ban_global_interval_seconds` ago. A provisional member's ban, or that
 of an account the bot first saw less than a day ago, counts against
 `provisional_bans_per_hour` and `provisional_bans_per_day` instead, with no
 spacing, so a wave of new spam accounts cannot outrun the bot. It does not hold its

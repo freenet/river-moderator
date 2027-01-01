@@ -3337,8 +3337,10 @@ async fn claim_ban_for_member(
 const NEW_ACCOUNT_HOURS: i64 = 24;
 
 /// Whether the bot first saw this key less than `NEW_ACCOUNT_HOURS` ago. No key,
-/// no record, a member already present when the registry was bootstrapped, or a
-/// read error all answer no: the ban then keeps the stricter limits.
+/// no record, a record adopted when the registry was bootstrapped, or a read
+/// error all answer no: the ban then keeps the stricter limits. "First saw" is
+/// the first message recorded under the key, so a member who was silent until
+/// today counts as new however long ago they joined.
 fn is_new_account(state: &ModerationState, pending: &PendingBan, now: DateTime<Utc>) -> bool {
     let tenure = state.members().and_then(|members| {
         members.get(
@@ -4468,12 +4470,18 @@ fn release_if_not_applied(state: &ModerationState, pending: &PendingBan, error: 
 /// The hourly cap normally ends the contest sooner.
 const MAX_BAN_WAITS: usize = 10;
 
+/// Waiting bans all wake when the spacing ends. They try one at a time, so that
+/// a burst of them does not start a burst of riverctl processes.
+static WAITING_BAN_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// What one attempt at a severe ban came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SevereBan {
     Executed,
     /// Refused or failed; not to be tried again for this decision.
     NotExecuted,
+    /// The room could not be read, so nothing was claimed or sent.
+    PreflightFailed,
     /// Refused only because another ban was just made; try again then.
     WaitUntil(DateTime<Utc>),
 }
@@ -4481,8 +4489,9 @@ enum SevereBan {
 /// `enforce_severe_ban`, except that a ban refused only by the spacing between
 /// full-member bans is made when the spacing allows it. The wait runs in a task
 /// of its own, so it holds no classification slot, and each attempt repeats
-/// every check (a message deleted meanwhile bans nobody). The wait is lost if
-/// the service stops; the ban audit then shows the refusal.
+/// every check (a message deleted meanwhile bans nobody). A wait that ends in a
+/// failure raises the alarm that the refusal held back. The wait is lost if the
+/// service stops; the ban audit then shows the refusal.
 async fn enforce_severe_ban_or_wait(
     config: &Arc<Config>,
     state: &Arc<ModerationState>,
@@ -4503,19 +4512,27 @@ async fn enforce_severe_ban_or_wait(
     tokio::spawn(async move {
         for waits_left in (0..MAX_BAN_WAITS).rev() {
             tokio::time::sleep((wake - Utc::now()).to_std().unwrap_or_default()).await;
-            match attempt_severe_ban(&config, &state, &audit, &decision, waits_left > 0).await {
-                Ok(SevereBan::WaitUntil(next)) => wake = next,
-                Ok(SevereBan::Executed | SevereBan::NotExecuted) => return,
-                Err(error) => {
-                    tracing::error!(
-                        decision_id = %decision.decision_id,
-                        member_id = %decision.trigger.author_id,
-                        error = %format!("{error:#}"),
-                        "a ban that waited for its turn failed"
-                    );
-                    return;
+            let turn = WAITING_BAN_TURN.lock().await;
+            let attempt =
+                attempt_severe_ban(&config, &state, &audit, &decision, waits_left > 0).await;
+            drop(turn);
+            let failure = match attempt {
+                Ok(SevereBan::WaitUntil(next)) => {
+                    wake = next;
+                    continue;
                 }
-            }
+                Ok(SevereBan::Executed | SevereBan::NotExecuted) => return,
+                Ok(SevereBan::PreflightFailed) => "the room could not be read".to_owned(),
+                Err(error) => format!("{error:#}"),
+            };
+            crate::alarm::raise(
+                crate::alarm::AlarmKind::BanBudgetExhausted,
+                &format!(
+                    "a ban of member {} that waited for its turn failed ({failure}); the member stays in the room",
+                    decision.trigger.author_id
+                ),
+            );
+            return;
         }
     });
     Ok(())
@@ -4607,7 +4624,7 @@ async fn attempt_severe_ban(
             error = %error_text,
             "ban preflight failed; no claim consumed, this member remains bannable"
         );
-        return Ok(SevereBan::NotExecuted);
+        return Ok(SevereBan::PreflightFailed);
     }
 
     // A member whose ban was just refused on a safety precondition is not
@@ -8176,7 +8193,9 @@ async fn renew_name_notice(
 /// (renamed, deleted, banned by hand, expired) is not there to take, and no one
 /// is removed. The removal itself goes through `enforce_severe_ban` with an
 /// audited decision of its own, so it is capped, claimed and recorded in the
-/// ban audit like every other model-backed removal.
+/// ban audit like every other model-backed removal. It does not wait for the
+/// spacing between bans: the member may take another name meanwhile. Refused, it
+/// raises the alarm, and the message is moderated as usual.
 #[allow(clippy::too_many_arguments)]
 async fn remove_for_kept_name(
     config: &Config,
@@ -13998,7 +14017,7 @@ case "$args" in
   [ -f "$d/bans.json" ] && cat "$d/bans.json" || echo '[]';;
 *"debug room-state"*) echo '{"member_count":10,"max_members":100}';;
 *"member sponsor"*) echo '{"success":true,"sponsored_member_id":"x"}';;
-*"debug contract-key"*) owner=${args##*contract-key }; echo "{\"room_owner_key\":\"$owner\",\"contract_key\":\"k\"}";;
+*"debug contract-key"*) [ -f "$d/contract_key_fail" ] && exit 1; owner=${args##*contract-key }; echo "{\"room_owner_key\":\"$owner\",\"contract_key\":\"k\"}";;
 *"member list"*)
   if [ -f "$d/members_fail" ]; then n=$(cat "$d/members_fail"); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$d/members_fail"; exit 1; fi; fi
   [ -f "$d/members.json" ] && { cat "$d/members.json"; exit 0; }; exit 1;;
@@ -17484,23 +17503,25 @@ esac
             assert_eq!(rig.calls_matching("member ban").len(), wave.len());
         }
 
-        /// Two bans of established members a moment apart, through the path a
-        /// judged message takes. `between` runs while the second one waits.
-        /// Returns how many were made at once, the ban audit once it contains
-        /// `end` this many times, and the alarms raised.
-        async fn two_established_bans(
+        /// Bans of these established members a moment apart, as
+        /// `process_message` makes them. `between` runs while the later ones
+        /// wait, with the directory that steers the fake riverctl. Returns how
+        /// many were made at once, the ban audit once it contains `end` this
+        /// many times, and the alarms raised.
+        async fn established_bans(
+            members: &[&str],
             per_hour: u64,
-            between: impl FnOnce(&ModerationState),
+            between: impl FnOnce(&ModerationState, &std::path::Path),
             end: (&str, usize),
         ) -> (usize, String, u64) {
             let mut rig = rig(Vec::new());
-            rig.config.policy.ban_global_interval_seconds = 5;
+            rig.config.policy.ban_global_interval_seconds = 8;
             rig.config.policy.bans_per_hour = per_hour;
-            set_members(&rig, &[("FULLAAAA", false), ("FULLBBBB", false)]);
-            let decisions = [
-                severe_decision(&rig, "FULLAAAA"),
-                severe_decision(&rig, "FULLBBBB"),
-            ];
+            set_members(
+                &rig,
+                &members.iter().map(|id| (*id, false)).collect::<Vec<_>>(),
+            );
+            let decisions: Vec<_> = members.iter().map(|id| severe_decision(&rig, id)).collect();
             let audits = RuntimeAudits {
                 decisions: Arc::new(
                     DecisionAuditLog::open(&rig._dir.path().join("decisions.jsonl")).unwrap(),
@@ -17512,6 +17533,7 @@ esac
                 _dir,
                 config,
                 state,
+                control,
                 ..
             } = rig;
             let (config, state) = (Arc::new(config), Arc::new(state));
@@ -17522,8 +17544,8 @@ esac
                     .unwrap();
             }
             let at_once = audit().matches(EXECUTED).count();
-            between(&state);
-            for _ in 0..300 {
+            between(&state, &control);
+            for _ in 0..600 {
                 if audit().matches(end.0).count() >= end.1 {
                     break;
                 }
@@ -17537,35 +17559,80 @@ esac
         }
 
         const EXECUTED: &str = "\"outcome\":\"executed\"";
+        const PAIR: [&str; 2] = ["FULLAAAA", "FULLBBBB"];
 
         #[tokio::test]
         async fn a_ban_refused_only_by_the_spacing_is_made_when_it_ends() {
-            let (at_once, audit, alarms) = two_established_bans(5, |_| {}, (EXECUTED, 2)).await;
+            let (at_once, audit, alarms) =
+                established_bans(&PAIR, 5, |_, _| {}, (EXECUTED, 2)).await;
             assert_eq!(at_once, 1, "the second one waits");
             assert_eq!(audit.matches(EXECUTED).count(), 2, "{audit}");
             assert_eq!(audit.matches("trying again at").count(), 1, "{audit}");
             assert_eq!(alarms, 0);
         }
 
+        /// Two wait; one of them loses the first turn and waits again.
+        #[tokio::test]
+        async fn a_waiting_ban_that_loses_its_turn_waits_again() {
+            let members = ["FULLAAAA", "FULLBBBB", "FULLCCCC"];
+            let (at_once, audit, alarms) =
+                established_bans(&members, 5, |_, _| {}, (EXECUTED, 3)).await;
+            assert_eq!(at_once, 1);
+            assert_eq!(audit.matches(EXECUTED).count(), 3, "{audit}");
+            assert_eq!(audit.matches("trying again at").count(), 3, "{audit}");
+            assert_eq!(alarms, 0);
+        }
+
+        /// Judged messages and report floods must use the waiting version.
+        #[test]
+        fn bans_of_judged_messages_wait_for_the_spacing() {
+            let source: String = include_str!("runtime.rs").split_whitespace().collect();
+            let start = source.find("asyncfnprocess_message(").unwrap();
+            let body = &source[start..];
+            let body = &body[..body.find("fnrecord_message_judgment(").unwrap()];
+            assert_eq!(body.matches("enforce_severe_ban_or_wait(").count(), 2);
+            assert_eq!(body.matches("enforce_severe_ban(").count(), 0);
+        }
+
         /// The checks are made again after the wait.
         #[tokio::test]
         async fn a_waiting_ban_is_dropped_when_its_message_is_deleted() {
-            let delete = |state: &ModerationState| {
+            let delete = |state: &ModerationState, _: &std::path::Path| {
                 state
                     .record_deletion(OWNER, "msg-FULLBBBB", Utc::now())
                     .unwrap();
             };
             let refused = "refused_changed_or_deleted_message";
-            let (_, audit, _) = two_established_bans(5, delete, (refused, 1)).await;
+            let (_, audit, _) = established_bans(&PAIR, 5, delete, (refused, 1)).await;
             assert!(audit.contains(refused), "{audit}");
             assert_eq!(audit.matches(EXECUTED).count(), 1, "{audit}");
+        }
+
+        /// The first refusal raised no alarm, so a wait that fails raises it.
+        #[tokio::test]
+        async fn a_waiting_ban_that_cannot_read_the_room_raises_the_alarm() {
+            let fail = |_: &ModerationState, control: &std::path::Path| {
+                std::fs::write(control.join("contract_key_fail"), "").unwrap();
+            };
+            let failed = "\"outcome\":\"failed\"";
+            let (_, audit, _) = established_bans(&PAIR, 5, fail, (failed, 1)).await;
+            assert!(audit.contains(failed), "{audit}");
+            assert_eq!(audit.matches(EXECUTED).count(), 1, "{audit}");
+            // Raised just after the audit row is written.
+            for _ in 0..50 {
+                if alarm_count(crate::alarm::AlarmKind::BanBudgetExhausted) > 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("no alarm");
         }
 
         /// The hourly cap is no matter of waiting: refused at once, with an alarm.
         #[tokio::test]
         async fn a_ban_over_the_hourly_cap_does_not_wait() {
             let (at_once, audit, alarms) =
-                two_established_bans(1, |_| {}, ("rate_limited", 1)).await;
+                established_bans(&PAIR, 1, |_, _| {}, ("rate_limited", 1)).await;
             assert_eq!(at_once, 1);
             assert!(audit.contains("rate_limited"), "{audit}");
             assert!(!audit.contains("trying again at"), "{audit}");
