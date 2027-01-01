@@ -2804,10 +2804,8 @@ async fn process_message(
             // including its audit record -- on a transient provider error,
             // and the second opinion now runs on every public action rather
             // than only on severe bans, so that is a routine occurrence
-            // rather than a rare one. Without a second opinion there is no
-            // confirmed decision for a nudge, so nothing is done; a severe
-            // first pass whose second opinion was UNUSABLE keeps its own
-            // decision instead (see `keep_first_pass`). The record still says
+            // rather than a rare one. The first pass stands instead (see
+            // `keep_first_pass`), except on a second look, and the record says
             // what was seen and why.
             Err(error) => {
                 // The reservation is already released by `metered_classify`.
@@ -9029,7 +9027,7 @@ impl NewcomerFallback<'_> {
                         Action::Allow,
                         Category::None,
                         format!(
-                            "Report not reviewed by the model ({cause_text}); the earlier decision on this message stands."
+                            "Report not reviewed by the model ({cause_text}); whatever was done about this message before stands."
                         ),
                     )
                     .is_some();
@@ -9264,7 +9262,9 @@ impl NewcomerFallback<'_> {
                     "{reason} First opinion: {:?}/{:?}.",
                     first.decision.action, first.decision.category
                 );
-                text.truncate(240);
+                // The error quoted in it need not be ASCII.
+                let cut = (0..=240).rev().find(|&at| text.is_char_boundary(at));
+                text.truncate(cut.unwrap_or(0));
                 text
             }
             None => reason,
@@ -17763,6 +17763,46 @@ esac
             );
         }
 
+        /// A long error that is not ASCII is cut between characters.
+        #[tokio::test]
+        async fn a_long_error_in_any_script_is_recorded() {
+            let f = FallbackRig::new(&[("PROVAAAA", true)]);
+            let message = newcomer_message("PROVAAAA", "msg");
+            let signals = temporal_signals(&message, &[]);
+            let fallback = NewcomerFallback {
+                config: &f.rig.config,
+                state: &f.rig.state,
+                audits: &f.audits,
+                message: &message,
+                context: &[],
+                tenure: &f.tenure,
+                signals: &signals,
+                counts: counts(0, 0, 0),
+                budget: Default::default(),
+                name_is_protected_identity: false,
+                first_opinion: Some(FirstOpinion {
+                    decision: crate::verdict::Decision {
+                        action: Action::Warn,
+                        category: Category::Abuse,
+                        reason: "x".into(),
+                        about_nickname: false,
+                    },
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    cost_microusd: 0,
+                    latency_ms: 0,
+                }),
+                second_look_for: None,
+            };
+            // One of the two has a character across the cut.
+            for lead in ["", "x"] {
+                let reason = format!("{lead}{}", "é".repeat(200));
+                let record = fallback.record(Action::Allow, Category::None, reason);
+                let kept = record.unwrap().classifier.reason;
+                assert!((239..=240).contains(&kept.len()));
+            }
+        }
+
         /// A question already put to the model is not a failure: no alarm, no
         /// record, no rules.
         #[tokio::test]
@@ -18588,6 +18628,23 @@ esac
                 assert_eq!(last["second_look_for"], "REPORTER");
                 assert_ne!(last["decision_id"], decisions[0]["decision_id"]);
             }
+        }
+
+        /// A report on a message nobody asked the model about is a first look,
+        /// where a failed second opinion leaves the first one standing.
+        #[tokio::test]
+        async fn a_report_on_an_unjudged_message_is_a_first_look() {
+            let live = Live::scripted(BURST_MEMBERS, &["warn:abuse"]).await;
+            live.send("OLDTIMER", 0, ORDINARY, 1, 1).await;
+            assert_eq!(model_requests(&live), 0);
+            live.send_report("REPORTER", "OLDTIMER-0-1", "OLDTIMER")
+                .await;
+            assert_eq!(model_requests(&live), 2);
+            let later = Utc::now() + Duration::days(1);
+            assert_eq!(live.state.due_low_severity(later).unwrap().len(), 1);
+            let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
+            assert_eq!(decisions.last().unwrap()["decided_action"], "warn");
+            assert!(decisions.last().unwrap().get("second_look_for").is_none());
         }
 
         /// The retry after an unusable second opinion is part of a second look.
