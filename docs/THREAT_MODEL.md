@@ -552,9 +552,10 @@ Residuals:
   later, which is when its notice comes down;
 - a message over `audit.max_message_bytes` is never recorded, so a link in it
   is not seen;
-- a pending record holds its message's key, so a second offence on the same
-  message (a non-emoji reaction, or an edit that swaps the flagged link for an
-  image or invitation) is not scheduled while it stands. It is
+- an author's pending record holds its message's key, so a second offence of
+  theirs on the same message (an edit that swaps the flagged link for an image
+  or invitation) is not scheduled while it stands. Reactions are keyed per
+  reactor and neither hold that key nor wait for it. The second offence is
   deliberately not re-judged when the record resolves: by then the member may
   be gone, and the other reasons' single short deadline would remove them
   unseen;
@@ -565,7 +566,12 @@ Residuals:
   decode a pending record carrying it, and while one exists it neither
   schedules nor enforces ANY self-delete offence. It also refuses a config
   carrying the new keys. Empty `flagged_sites` on the new binary, wait for
-  pending flagged records to resolve, then revert config and binary together.
+  pending flagged records to resolve, then revert config and binary together;
+- rollback: a binary from before reactions had their own key cannot clear a
+  pending reaction record, so it would repeat the record's last action on every
+  sweep. Roll back when no non-emoji reaction is pending (each resolves within
+  `bad_reaction_grace_seconds`). Going forward, old records are re-keyed when
+  the database is opened.
 
 ### Invitations to the off-topic room
 
