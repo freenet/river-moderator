@@ -444,7 +444,12 @@ pub async fn run_moderator(config: Config) -> Result<()> {
                 //
                 // Taking the record removes it, so the sweep cannot also act on
                 // this offence and ban someone who already complied.
-                if let Some(pending) = state.take_timestamp_enforcement(&room_owner, &message_id)? {
+                //
+                // More than one record can go: the author's own offence, and
+                // each reaction on the message.
+                for pending in
+                    state.take_timestamp_enforcements_for_message(&room_owner, &message_id)?
+                {
                     // The member may have a further flagged link waiting behind
                     // this one (see `follow_up_flagged_links`).
                     if follows_up(pending.reason) && !config.policy.flagged_sites.is_empty() {
@@ -5065,9 +5070,9 @@ fn asks_for_flagged_links(is_report: bool, is_deputy: bool, is_protected: bool) 
 
 /// Whether a resolved offence should be followed by a look for the member's
 /// next flagged link. Every message-based reason can hide one (a message is
-/// tracked under its first matching reason only). A reaction is not followed
-/// up: its record shares the reacted-to message's key, which can delay a
-/// flagged record on that message, a residual the threat model records.
+/// tracked under its first matching reason only). A reaction hides none: it is
+/// tracked apart from the message it is on, and does not hold back a flagged
+/// link by the same member.
 fn follows_up(reason: SelfDeleteReason) -> bool {
     reason != SelfDeleteReason::BadReaction
 }
@@ -5495,8 +5500,13 @@ async fn begin_reaction_enforcement(
         warning_message_id,
         ..pending
     };
-    state.clear_timestamp_enforcement(&stored.room_owner, &stored.target_message_id)?;
-    state.schedule_timestamp_enforcement(&stored)?;
+    if !state.advance_timestamp_enforcement(&stored)? {
+        // The record went while the notice was being sent, before it knew the
+        // notice's ID: the sweep resolved it, or took it with the member's
+        // others after a ban. Take the notice down here, or nothing would.
+        withdraw_offence(config, state, &stored).await;
+        return Ok(());
+    }
     tracing::warn!(
         member_id = %stored.member_id,
         enforce_after = %stored.enforce_after,
@@ -5610,7 +5620,7 @@ async fn handle_due(
             escalated = pending.escalated,
             "timestamp enforcement due; no action outside enforce mode"
         );
-        let _ = state.clear_timestamp_enforcement(&pending.room_owner, &pending.target_message_id);
+        let _ = state.clear_timestamp_enforcement_if_same(&pending);
         return;
     }
 
@@ -5710,8 +5720,7 @@ async fn handle_due(
                 }
                 return;
             }
-            let _ =
-                state.clear_timestamp_enforcement(&pending.room_owner, &pending.target_message_id);
+            let _ = state.clear_timestamp_enforcement_if_same(&pending);
             return;
         }
     };
@@ -5742,7 +5751,7 @@ async fn handle_due(
             reason = ?pending.reason,
             "offending message deleted or fixed by its author; warning retracted"
         );
-        let _ = state.clear_timestamp_enforcement(&pending.room_owner, &pending.target_message_id);
+        let _ = state.clear_timestamp_enforcement_if_same(&pending);
         // An edit can resolve this offence and leave a flagged link in
         // the same message, and a member's further links wait behind
         // their first. Either way, look for the next one now.
@@ -5845,8 +5854,7 @@ async fn handle_due(
                     reason = ?pending.reason,
                     "ban deadline on a reason with no final notice; dropped"
                 );
-                let _ = state
-                    .clear_timestamp_enforcement(&pending.room_owner, &pending.target_message_id);
+                let _ = state.clear_timestamp_enforcement_if_same(&pending);
                 return;
             };
             let final_deadline = reanchor_ban_deadline(ban_after, Utc::now(), min_notice);
@@ -6014,9 +6022,7 @@ async fn handle_due(
             reason = ?pending.reason,
             "deadline passed but the member is immune; the warning stands, no removal"
         );
-        if let Err(error) =
-            state.clear_timestamp_enforcement(&pending.room_owner, &pending.target_message_id)
-        {
+        if let Err(error) = state.clear_timestamp_enforcement_if_same(&pending) {
             tracing::error!(
                 error = %format!("{error:#}"),
                 "could not clear the enforcement entry for an immune member"
@@ -6153,7 +6159,7 @@ async fn handle_due(
             )
         }
     }
-    let _ = state.clear_timestamp_enforcement(&pending.room_owner, &pending.target_message_id);
+    let _ = state.clear_timestamp_enforcement_if_same(&pending);
 }
 
 /// Set while the standing alarm record cannot be written, so that every pass
@@ -11758,7 +11764,7 @@ mod tests {
             .map(|offset| offset + loop_body_start)
             .expect("the sweep loop must gate escalation and ban on enforce mode");
         let mode_gate_exit = squashed[mode_gate..]
-            .find("let_=state.clear_timestamp_enforcement(&pending.room_owner,&pending.target_message_id);return;}")
+            .find("let_=state.clear_timestamp_enforcement_if_same(&pending);return;}")
             .map(|offset| offset + mode_gate);
         assert!(
             mode_gate_exit.is_some(),
@@ -13221,6 +13227,11 @@ mod tests {
             ],
         );
 
+        // It also resolves every pending offence on the message, not one.
+        assert!(delete_arm.contains(
+            "forpendinginstate.take_timestamp_enforcements_for_message(&room_owner,&message_id)?{"
+        ));
+
         // Bans made by anyone are read from the room's ban list when a room
         // change calls for it (see `RosterWork::note`), never inferred from
         // absence alone.
@@ -13836,7 +13847,8 @@ case "$args" in
   n=$(wc -l < "$d/calls.log" | tr -d ' ')
   echo "{\"status\":\"success\",\"action\":\"reply\",\"message_id\":\"notice-$n\"}";;
 *"message delete"*) echo '{"status":"success","action":"delete"}';;
-*"message send"*) [ -f "$d/send_fail" ] && { echo boom >&2; exit 1; }
+*"message send"*) while [ -f "$d/send_hold" ]; do sleep 0.01; done
+  [ -f "$d/send_fail" ] && { echo boom >&2; exit 1; }
   n=$(wc -l < "$d/calls.log" | tr -d ' ')
   echo "{\"status\":\"success\",\"message\":\"sent\",\"message_id\":\"sent-$n\"}";;
 *"dm invite"*) [ -f "$d/invite_garbled" ] && { echo "not json"; exit 0; }
@@ -17091,7 +17103,9 @@ esac
             let mut late = due_flagged("m", true, Some("n1"));
             late.ban_after = Some(Utc::now() - Duration::hours(2));
             late.enforce_after = Utc::now() - Duration::hours(2);
-            rig.state.clear_timestamp_enforcement(OWNER, "m").unwrap();
+            rig.state
+                .take_timestamp_enforcements_for_message(OWNER, "m")
+                .unwrap();
             rig.seed(&late);
             handle_due(&rig.config, &rig.state, &rig.roster, late).await;
             assert!(rig.calls_matching("member ban").is_empty());
@@ -22317,7 +22331,9 @@ esac
                 enforce_after: Utc::now() - Duration::seconds(1),
                 ..escalated
             };
-            rig.state.clear_timestamp_enforcement(OWNER, "m").unwrap();
+            rig.state
+                .take_timestamp_enforcements_for_message(OWNER, "m")
+                .unwrap();
             rig.sweep(due).await;
             assert_eq!(
                 rig.calls_matching("member ban").len(),
@@ -22359,7 +22375,9 @@ esac
                 enforce_after: Utc::now() - Duration::seconds(1),
                 ..retried
             };
-            rig.state.clear_timestamp_enforcement(OWNER, "m").unwrap();
+            rig.state
+                .take_timestamp_enforcements_for_message(OWNER, "m")
+                .unwrap();
             rig.sweep(much_later).await;
             assert_eq!(deleted_ids(&rig), ["n1"], "withdrawn");
             assert!(rig.pending().is_empty());
@@ -22521,7 +22539,9 @@ esac
             assert!(rig.calls_matching("member ban").is_empty());
             let escalated = rig.pending().pop().expect("escalated record stored");
             assert!(escalated.escalated);
-            rig.state.clear_timestamp_enforcement(OWNER, "m").unwrap();
+            rig.state
+                .take_timestamp_enforcements_for_message(OWNER, "m")
+                .unwrap();
             rig.sweep(PendingTimestampEnforcement {
                 enforce_after: Utc::now() - Duration::seconds(1),
                 ..escalated
@@ -22621,6 +22641,99 @@ esac
             let pending = rig.pending();
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].warning_message_id, None);
+        }
+
+        /// Reactions are tracked per reactor: one on a message neither hides
+        /// another member's reaction on it nor an offence by its author.
+        #[tokio::test]
+        async fn offences_by_different_members_on_one_message_are_all_noticed() {
+            let rig = rig(Vec::new());
+            for reactor in ["REACTOR1", "REACTOR2", "REACTOR1"] {
+                begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", reactor)
+                    .await
+                    .unwrap();
+            }
+            begin_self_delete_enforcement(
+                &rig.config,
+                &rig.state,
+                &verified("m", "![](https://example.com/a.png)"),
+                0,
+                SelfDeleteReason::EmbeddedImage,
+            )
+            .await
+            .unwrap();
+            let mut members: Vec<_> = rig
+                .pending()
+                .into_iter()
+                .map(|pending| {
+                    assert!(pending.warning_message_id.is_some(), "{pending:?}");
+                    pending.member_id
+                })
+                .collect();
+            members.sort();
+            assert_eq!(members, [MEMBER, "REACTOR1", "REACTOR2"]);
+            assert_eq!(rig.calls_matching("message send").len(), 2);
+            assert_eq!(rig.calls_matching("message reply").len(), 1);
+        }
+
+        /// Resolving a reaction leaves the author's own offence on the same
+        /// message in place.
+        #[tokio::test]
+        async fn a_withdrawn_reaction_leaves_the_authors_offence_pending() {
+            let rig = rig(Vec::new());
+            rig.set_list(&[("m", MEMBER, "x")]);
+            begin_self_delete_enforcement(
+                &rig.config,
+                &rig.state,
+                &verified("m", "![](https://example.com/a.png)"),
+                0,
+                SelfDeleteReason::EmbeddedImage,
+            )
+            .await
+            .unwrap();
+            begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", "REACTOR1")
+                .await
+                .unwrap();
+            let reaction = rig
+                .pending()
+                .into_iter()
+                .find(|pending| pending.member_id == "REACTOR1")
+                .expect("the reaction is tracked");
+            let notice = reaction.warning_message_id.clone().unwrap();
+            // The listing shows no reactions, so the reactor complied.
+            handle_due(&rig.config, &rig.state, &rig.roster, reaction).await;
+            assert_eq!(deleted_ids(&rig), [notice]);
+            let left = rig.pending();
+            assert_eq!(left.len(), 1);
+            assert_eq!(left[0].reason, SelfDeleteReason::EmbeddedImage);
+        }
+
+        /// The record is taken while the notice is being sent (the sweep runs
+        /// alongside the event loop): the notice comes down and no record is
+        /// left behind.
+        #[tokio::test]
+        async fn a_reaction_resolved_during_the_send_retracts_its_notice() {
+            let rig = rig(Vec::new());
+            rig.flag("send_hold");
+            let taken_during_send = async {
+                while rig.calls_matching("message send").is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let taken = rig
+                    .state
+                    .take_timestamp_enforcements_for_member(OWNER, "REACTOR1")
+                    .unwrap();
+                assert_eq!(taken.len(), 1);
+                assert_eq!(taken[0].warning_message_id, None);
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+            };
+            let (begun, ()) = tokio::join!(
+                begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", "REACTOR1"),
+                taken_during_send
+            );
+            begun.unwrap();
+            assert_eq!(deleted_ids(&rig), ["sent-1"]);
+            assert!(rig.pending().is_empty());
         }
 
         /// The live listing asks for the whole room, not a truncated page.

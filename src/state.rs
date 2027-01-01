@@ -959,7 +959,7 @@ impl ModerationState {
         write.open_table(PENDING_LOW_SEVERITY)?;
         write.open_table(ACTION_LIMITS)?;
         write.open_table(REPORT_OUTCOMES)?;
-        write.open_table(PENDING_TIMESTAMP)?;
+        rekey_pending_reactions(&mut write.open_table(PENDING_TIMESTAMP)?)?;
         write.open_table(PENDING_IMPERSONATION)?;
         write.open_table(NICKNAME_HOLDERS)?;
         write.open_table(NICKNAME_META)?;
@@ -1439,13 +1439,14 @@ impl ModerationState {
         Ok(prior)
     }
 
-    /// Queue a future-dated message for enforcement. Idempotent per message, so
-    /// a redelivery or restart cannot stack two deadlines on one offence.
+    /// Queue a self-delete offence for enforcement. Idempotent per message (per
+    /// message and reactor for a reaction, see `pending_key`), so a redelivery
+    /// or restart cannot stack two deadlines on one offence.
     pub fn schedule_timestamp_enforcement(
         &self,
         pending: &PendingTimestampEnforcement,
     ) -> Result<bool> {
-        let key = event_key(&pending.room_owner, &pending.target_message_id);
+        let key = pending_key(pending);
         let write = self.database.begin_write()?;
         let mut table = write.open_table(PENDING_TIMESTAMP)?;
         if table.get(key.as_str())?.is_some() {
@@ -1493,29 +1494,27 @@ impl ModerationState {
     /// Overwrite an already-scheduled timestamp enforcement in place, moving it
     /// from its escalation stage to its ban stage.
     ///
-    /// Unlike `schedule_timestamp_enforcement`, this does not dedupe by member:
-    /// it assumes the caller just read this exact record via
+    /// Unlike `schedule_timestamp_enforcement`, this does not dedupe by
+    /// member: it assumes the caller just read this exact record via
     /// `due_timestamp_enforcements` and is advancing it, not creating a new
     /// offence. It guards against the record having changed since that read --
     /// not just having been REMOVED (the author complied and the delete-event
-    /// handler already took it via `take_timestamp_enforcement`), but having
-    /// been REPLACED by an unrelated record at the same key. `target_message_id`
+    /// handler already took it via `take_timestamp_enforcements_for_message`),
+    /// but having been REPLACED by another record at the same key. The key
     /// alone is not a stable identity: a redelivered message re-enters
     /// `begin_self_delete_enforcement` and reserves a fresh record the instant
-    /// the delete handler frees the key, and `begin_reaction_enforcement` keys
-    /// a `BadReaction` offence on the REACTED-TO message's ID, so it can share
-    /// a key with an unrelated message-content offence on that same message.
-    /// A presence-only check would happily overwrite either of those with this
-    /// call's stale data. The identity check (`member_id` + `warned_at`, which
-    /// together uniquely pin the offence this record was created for) closes
-    /// that gap. Returns `false` when identity does not match -- gone,
-    /// replaced, or anything else -- so the caller never treats someone else's
-    /// record as freshly escalated by this call.
+    /// the delete handler frees the key. A presence-only check would happily
+    /// overwrite that with this call's stale data. The identity check
+    /// (`member_id` + `warned_at`, which together uniquely pin the offence
+    /// this record was created for) closes that gap. Returns `false` when
+    /// identity does not match -- gone, replaced, or anything else -- so the
+    /// caller never treats someone else's record as freshly escalated by this
+    /// call.
     pub fn advance_timestamp_enforcement(
         &self,
         pending: &PendingTimestampEnforcement,
     ) -> Result<bool> {
-        let key = event_key(&pending.room_owner, &pending.target_message_id);
+        let key = pending_key(pending);
         let write = self.database.begin_write()?;
         let mut table = write.open_table(PENDING_TIMESTAMP)?;
         let identity_matches = match table.get(key.as_str())? {
@@ -1554,30 +1553,36 @@ impl ModerationState {
         Ok(due)
     }
 
-    /// Take the pending enforcement for `target_message_id`, if any.
+    /// Take every pending record on `target_message_id`: its author's offence,
+    /// and any member's reaction on it, which goes when the message does.
     ///
-    /// Removes and returns it in one step so a delete event and the deadline
+    /// Removes and returns them in one step so a delete event and the deadline
     /// sweep cannot both act on the same offence.
-    pub fn take_timestamp_enforcement(
+    pub fn take_timestamp_enforcements_for_message(
         &self,
         room_owner: &str,
         target_message_id: &str,
-    ) -> Result<Option<PendingTimestampEnforcement>> {
-        let key = event_key(room_owner, target_message_id);
+    ) -> Result<Vec<PendingTimestampEnforcement>> {
         let write = self.database.begin_write()?;
         let mut table = write.open_table(PENDING_TIMESTAMP)?;
-        let existing = table.get(key.as_str())?;
-        let pending: Option<PendingTimestampEnforcement> = existing
-            .as_ref()
-            .map(|entry| serde_json::from_slice(entry.value()))
-            .transpose()?;
-        drop(existing);
-        if pending.is_some() {
-            table.remove(key.as_str())?;
+        let mut keys = vec![event_key(room_owner, target_message_id)];
+        let prefix = reaction_key_prefix(room_owner, target_message_id);
+        for entry in table.range(prefix.as_str()..)? {
+            let (key, _) = entry?;
+            if !key.value().starts_with(&prefix) {
+                break;
+            }
+            keys.push(key.value().to_owned());
+        }
+        let mut taken = Vec::new();
+        for key in keys {
+            if let Some(value) = table.remove(key.as_str())? {
+                taken.push(serde_json::from_slice(value.value())?);
+            }
         }
         drop(table);
         write.commit()?;
-        Ok(pending)
+        Ok(taken)
     }
 
     /// Take every pending self-delete record for `member_id`, so that a ban,
@@ -1609,29 +1614,15 @@ impl ModerationState {
         Ok(taken)
     }
 
-    pub fn clear_timestamp_enforcement(
-        &self,
-        room_owner: &str,
-        target_message_id: &str,
-    ) -> Result<()> {
-        let key = event_key(room_owner, target_message_id);
-        let write = self.database.begin_write()?;
-        let mut table = write.open_table(PENDING_TIMESTAMP)?;
-        table.remove(key.as_str())?;
-        drop(table);
-        write.commit()?;
-        Ok(())
-    }
-
-    /// Clear the pending record for `pending`'s message only if it is still
-    /// the same offence (`member_id` + `warned_at`, as in
+    /// Clear the pending record at `pending`'s key only if it is still the
+    /// same offence (`member_id` + `warned_at`, as in
     /// `advance_timestamp_enforcement`). A record that has since been replaced
     /// at the same key is left alone. Returns whether anything was cleared.
     pub fn clear_timestamp_enforcement_if_same(
         &self,
         pending: &PendingTimestampEnforcement,
     ) -> Result<bool> {
-        let key = event_key(&pending.room_owner, &pending.target_message_id);
+        let key = pending_key(pending);
         let write = self.database.begin_write()?;
         let mut table = write.open_table(PENDING_TIMESTAMP)?;
         let same = match table.get(key.as_str())? {
@@ -3919,6 +3910,47 @@ fn event_key(room: &str, message: &str) -> String {
     format!("{room}:{message}")
 }
 
+/// What the `PENDING_TIMESTAMP` keys of all reactions on `message` start with.
+fn reaction_key_prefix(room: &str, message: &str) -> String {
+    format!("{}:reaction:", event_key(room, message))
+}
+
+/// The `PENDING_TIMESTAMP` key of `pending`. A reaction belongs to the member
+/// who set it, not to the message's author, so it has a key of its own per
+/// reactor; every other offence is the author's and is keyed by the message.
+fn pending_key(pending: &PendingTimestampEnforcement) -> String {
+    if pending.reason == SelfDeleteReason::BadReaction {
+        let prefix = reaction_key_prefix(&pending.room_owner, &pending.target_message_id);
+        format!("{prefix}{}", pending.member_id)
+    } else {
+        event_key(&pending.room_owner, &pending.target_message_id)
+    }
+}
+
+/// Move reaction records written before reactions had their own key
+/// (`pending_key`) to it; nothing would find them under the old one. A record
+/// that does not decode is left for the sweep to report: it must not stop the
+/// service from starting.
+fn rekey_pending_reactions(table: &mut redb::Table<'_, &str, &[u8]>) -> Result<()> {
+    let mut moved = Vec::new();
+    for entry in table.iter()? {
+        let (key, value) = entry?;
+        let Ok(pending) = serde_json::from_slice::<PendingTimestampEnforcement>(value.value())
+        else {
+            continue;
+        };
+        let new_key = pending_key(&pending);
+        if key.value() != new_key {
+            moved.push((key.value().to_owned(), new_key, value.value().to_vec()));
+        }
+    }
+    for (old_key, new_key, value) in moved {
+        table.remove(old_key.as_str())?;
+        table.insert(new_key.as_str(), value.as_slice())?;
+    }
+    Ok(())
+}
+
 /// The ban marker in `room` for `member_id` (a short id), whatever key it is
 /// stored under. Scans the room's markers, which are few.
 fn find_marker<T: ReadableTable<&'static str, &'static [u8]>>(
@@ -4276,7 +4308,10 @@ mod tests {
         };
         state.schedule_timestamp_enforcement(&pending).unwrap();
 
-        let taken = state.take_timestamp_enforcement("room", "msg").unwrap();
+        let taken = state
+            .take_timestamp_enforcements_for_message("room", "msg")
+            .unwrap()
+            .pop();
         assert_eq!(
             taken.expect("record must be returned").warning_message_id,
             Some("notice-1".into()),
@@ -4289,8 +4324,9 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(state
-            .take_timestamp_enforcement("room", "msg")
+            .take_timestamp_enforcements_for_message("room", "msg")
             .unwrap()
+            .pop()
             .is_none());
     }
 
@@ -4384,8 +4420,9 @@ mod tests {
 
         // Author complies; the delete-event handler takes (removes) it.
         assert!(state
-            .take_timestamp_enforcement("room", "msg")
+            .take_timestamp_enforcements_for_message("room", "msg")
             .unwrap()
+            .pop()
             .is_some());
 
         // The sweep, racing against that compliance, tries to advance the
@@ -4406,9 +4443,7 @@ mod tests {
 
     /// `target_message_id` alone is not a stable identity for this key: a
     /// redelivered message can reserve a FRESH record the instant the delete
-    /// handler frees the key, and a `BadReaction` offence is keyed on the
-    /// reacted-to message's ID, so it can share a key with an unrelated
-    /// message-content offence on the same message. A presence-only check
+    /// handler frees the key. A presence-only check
     /// (any record exists at this key) cannot tell "my own record, still
     /// pending" from "a different record now occupies my key" -- it must
     /// check identity (member + warned_at), or the stale sweep clobbers
@@ -4434,22 +4469,22 @@ mod tests {
         };
         state.schedule_timestamp_enforcement(&stale).unwrap();
 
-        // Compliance removes it, then a DIFFERENT offence -- a BadReaction on
-        // the same message, or a redelivered message from a different member
-        // -- lands at the exact same key.
+        // Compliance removes it, then a DIFFERENT offence on the same message
+        // lands at the exact same key.
         assert!(state
-            .take_timestamp_enforcement("room", "msg")
+            .take_timestamp_enforcements_for_message("room", "msg")
             .unwrap()
+            .pop()
             .is_some());
         let fresh = PendingTimestampEnforcement {
-            reason: SelfDeleteReason::BadReaction,
+            reason: SelfDeleteReason::EmbeddedImage,
             room_owner: "room".into(),
             member_id: "member-b".into(),
             target_message_id: "msg".into(),
-            target_content_hash: String::new(),
+            target_content_hash: "hash".into(),
             warning_message_id: Some("notice-fresh".into()),
             claimed_skew_seconds: 0,
-            reaction_emoji: Some("x".into()),
+            reaction_emoji: None,
             warned_at: at(50),
             enforce_after: at(50) + Duration::seconds(120),
             escalated: false,
@@ -4475,7 +4510,7 @@ mod tests {
             .unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].member_id, "member-b");
-        assert_eq!(due[0].reason, SelfDeleteReason::BadReaction);
+        assert_eq!(due[0].reason, SelfDeleteReason::EmbeddedImage);
         assert!(!due[0].escalated, "must not have been marked escalated");
     }
 
@@ -4508,8 +4543,9 @@ mod tests {
         };
         state.schedule_timestamp_enforcement(&stale).unwrap();
         assert!(state
-            .take_timestamp_enforcement("room", "msg")
+            .take_timestamp_enforcements_for_message("room", "msg")
             .unwrap()
+            .pop()
             .is_some());
 
         // The message is redelivered and reserves a fresh record for the
@@ -4828,7 +4864,9 @@ mod tests {
         assert!(state.schedule_timestamp_enforcement(&other).unwrap());
 
         // Once resolved, the member can be warned again for a later offence.
-        state.clear_timestamp_enforcement("room", "first").unwrap();
+        state
+            .take_timestamp_enforcements_for_message("room", "first")
+            .unwrap();
         assert!(state
             .schedule_timestamp_enforcement(&pending("fourth"))
             .unwrap());
@@ -4887,7 +4925,9 @@ mod tests {
                 .unwrap(),
             "other reasons still deduplicate among themselves"
         );
-        state.clear_timestamp_enforcement("room", "a").unwrap();
+        state
+            .take_timestamp_enforcements_for_message("room", "a")
+            .unwrap();
         assert!(
             state
                 .schedule_timestamp_enforcement(&flagged_pending("b", link))
@@ -5009,7 +5049,9 @@ mod tests {
             warned_at: at(5),
             ..original.clone()
         };
-        state.clear_timestamp_enforcement("room", "m").unwrap();
+        state
+            .take_timestamp_enforcements_for_message("room", "m")
+            .unwrap();
         state.schedule_timestamp_enforcement(&replacement).unwrap();
         assert!(!state
             .clear_timestamp_enforcement_if_same(&original)
@@ -5029,6 +5071,125 @@ mod tests {
             .due_timestamp_enforcements(at(0) + Duration::days(1))
             .unwrap()
             .is_empty());
+    }
+
+    fn reaction_pending(msg: &str, member: &str) -> PendingTimestampEnforcement {
+        PendingTimestampEnforcement {
+            member_id: member.into(),
+            reaction_emoji: Some("text".into()),
+            ban_after: None,
+            ..flagged_pending(msg, SelfDeleteReason::BadReaction)
+        }
+    }
+
+    fn pending_members(state: &ModerationState) -> Vec<(String, String)> {
+        let mut all: Vec<_> = state
+            .due_timestamp_enforcements(at(0) + Duration::days(1))
+            .unwrap()
+            .into_iter()
+            .map(|pending| (pending.target_message_id, pending.member_id))
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// A reaction's record is its reactor's, so it is separate from the
+    /// author's on the same message and from other reactors', each is advanced
+    /// and cleared alone, and the message's deletion takes them all.
+    #[test]
+    fn reactions_are_tracked_per_reactor() {
+        let dir = tempdir().unwrap();
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        let first = reaction_pending("m", "reactor-1");
+        let second = reaction_pending("m", "reactor-2");
+        let own = flagged_pending("m", SelfDeleteReason::EmbeddedImage);
+        // Other messages, whose keys sort before and after the reactions on m.
+        let longer_id = reaction_pending("m2", "reactor-3");
+        let later_id = reaction_pending("n", "reactor-4");
+        for pending in [&first, &second, &own, &longer_id, &later_id] {
+            assert!(state.schedule_timestamp_enforcement(pending).unwrap());
+            assert!(!state.schedule_timestamp_enforcement(pending).unwrap());
+        }
+        // Still one notice per member, whatever they reacted to.
+        assert!(!state
+            .schedule_timestamp_enforcement(&reaction_pending("other", "reactor-1"))
+            .unwrap());
+
+        let advanced = PendingTimestampEnforcement {
+            warning_message_id: Some("new-notice".into()),
+            ..second.clone()
+        };
+        assert!(state.advance_timestamp_enforcement(&advanced).unwrap());
+        assert!(state.clear_timestamp_enforcement_if_same(&first).unwrap());
+        let pair = |message: &str, member: &str| (message.to_owned(), member.to_owned());
+        assert_eq!(
+            pending_members(&state),
+            [
+                pair("m", "member"),
+                pair("m", "reactor-2"),
+                pair("m2", "reactor-3"),
+                pair("n", "reactor-4")
+            ]
+        );
+
+        assert!(state.schedule_timestamp_enforcement(&first).unwrap());
+        let mut notices: Vec<_> = state
+            .take_timestamp_enforcements_for_message("room", "m")
+            .unwrap()
+            .into_iter()
+            .map(|pending| (pending.member_id, pending.warning_message_id.unwrap()))
+            .collect();
+        notices.sort();
+        assert_eq!(
+            notices,
+            [
+                pair("member", "notice-m"),
+                pair("reactor-1", "notice-m"),
+                pair("reactor-2", "new-notice")
+            ]
+        );
+        assert_eq!(
+            pending_members(&state),
+            [pair("m2", "reactor-3"), pair("n", "reactor-4")]
+        );
+    }
+
+    /// A reaction record written under its message's key, as older versions
+    /// did, is moved when the database is opened. Other records stay put, and
+    /// one that does not decode does not stop the open.
+    #[test]
+    fn old_reaction_records_are_rekeyed_on_open() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.redb");
+        let old = reaction_pending("m", "reactor-1");
+        let image = flagged_pending("image", SelfDeleteReason::EmbeddedImage);
+        {
+            let state = ModerationState::open(&path).unwrap();
+            state.schedule_timestamp_enforcement(&image).unwrap();
+            let write = state.database.begin_write().unwrap();
+            {
+                let mut table = write.open_table(PENDING_TIMESTAMP).unwrap();
+                let encoded = serde_json::to_vec(&old).unwrap();
+                table.insert("room:m", encoded.as_slice()).unwrap();
+                table.insert("room:z", b"not json".as_slice()).unwrap();
+            }
+            write.commit().unwrap();
+        }
+        // Twice: a second open finds nothing to move.
+        for _ in 0..2 {
+            let state = ModerationState::open(&path).unwrap();
+            let read = state.database.begin_read().unwrap();
+            let table = read.open_table(PENDING_TIMESTAMP).unwrap();
+            let keys: Vec<String> = table
+                .iter()
+                .unwrap()
+                .map(|entry| entry.unwrap().0.value().to_owned())
+                .collect();
+            assert_eq!(keys, ["room:image", "room:m:reaction:reactor-1", "room:z"]);
+        }
+        let state = ModerationState::open(&path).unwrap();
+        assert!(state.clear_timestamp_enforcement_if_same(&old).unwrap());
+        assert!(state.clear_timestamp_enforcement_if_same(&image).unwrap());
     }
 
     /// The history answers "did this author post anything earlier" by
@@ -5091,7 +5252,9 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].warning_message_id.as_deref(), Some("warning-1"));
 
-        state.clear_timestamp_enforcement("room", "msg").unwrap();
+        state
+            .take_timestamp_enforcements_for_message("room", "msg")
+            .unwrap();
         assert!(state
             .due_timestamp_enforcements(at(0) + Duration::seconds(600))
             .unwrap()
