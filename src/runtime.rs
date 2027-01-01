@@ -3075,7 +3075,7 @@ async fn process_message(
                 "report flooding classified as severe abuse"
             );
             if config.service.mode == Mode::Enforce {
-                enforce_severe_ban(&config, &state, &audits.bans, &decision).await?;
+                enforce_severe_ban_or_wait(&config, &state, &audits, &decision).await?;
             }
         }
     }
@@ -3188,7 +3188,7 @@ async fn process_message(
     // "warn, then ban if it continues" could not execute, and had removed
     // nobody in 19,411 decisions.
     if config.service.mode == Mode::Enforce && decided.action == crate::verdict::Action::Ban {
-        enforce_severe_ban(&config, &state, &audits.bans, &record).await?;
+        enforce_severe_ban_or_wait(&config, &state, &audits, &record).await?;
     }
     Ok(())
 }
@@ -3261,9 +3261,9 @@ fn record_message_judgment(
 }
 
 /// Claim the one-shot ban for `pending.member_id` against the right budget:
-/// the provisional budget (no spacing) for a proof-of-work admitted member, the
-/// full-member limits otherwise. Which one comes from the room's roster, reused
-/// for a few seconds during a burst. Also returns how the target was classified,
+/// the provisional budget (no spacing) for a newcomer, the full-member limits
+/// otherwise (see `claim_for_target`). The member's class comes from the room's
+/// roster, reused for a few seconds during a burst. Also returns how the target was classified,
 /// so a caller can tell a real refusal from one caused by an unreadable roster.
 async fn claim_ban_for_member(
     config: &Config,
@@ -3331,6 +3331,39 @@ async fn claim_ban_for_member(
     Ok((claim, target, pending))
 }
 
+/// A ban of an account the bot first saw less than this long ago uses the
+/// provisional budget, so that a wave of new spam accounts is not held to the
+/// limits that protect established members.
+const NEW_ACCOUNT_HOURS: i64 = 24;
+
+/// Whether the bot first saw this key less than `NEW_ACCOUNT_HOURS` ago. No key,
+/// no record, a member already present when the registry was bootstrapped, or a
+/// read error all answer no: the ban then keeps the stricter limits.
+fn is_new_account(state: &ModerationState, pending: &PendingBan, now: DateTime<Utc>) -> bool {
+    let tenure = state.members().and_then(|members| {
+        members.get(
+            &pending.room_owner,
+            &pending.member_id,
+            pending.verifying_key.as_deref(),
+        )
+    });
+    match tenure {
+        Ok(Some(tenure)) => {
+            !tenure.bootstrapped_as_existing
+                && now - tenure.first_observed_at < Duration::hours(NEW_ACCOUNT_HOURS)
+        }
+        Ok(None) => false,
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                member_id = %pending.member_id,
+                "could not read how long a member has been here; using the full-member ban limits"
+            );
+            false
+        }
+    }
+}
+
 fn claim_for_target(
     config: &Config,
     state: &ModerationState,
@@ -3341,14 +3374,17 @@ fn claim_for_target(
 ) -> Result<BanClaim> {
     // A member the bot sponsored keeps the provisional budget for a while: the
     // bot's own sponsorship is its bet, and a bad one must be removable at the
-    // rate newcomers are. Everyone else is unchanged.
+    // rate newcomers are.
     let fast_sponsored = class == crate::river_action::BanTargetClass::Full
         && bot_owned_root.is_some_and(|root| {
             now - root.sponsored_at
                 < Duration::days(config.sponsor.sponsored_fast_budget_days as i64)
         });
     Ok(
-        if class == crate::river_action::BanTargetClass::Provisional || fast_sponsored {
+        if class == crate::river_action::BanTargetClass::Provisional
+            || fast_sponsored
+            || is_new_account(state, pending, now)
+        {
             state.claim_provisional_ban(
                 pending,
                 Utc::now(),
@@ -3994,7 +4030,7 @@ async fn ban_provisional_without_model(
     };
     match claim {
         BanClaim::Claimed => {}
-        BanClaim::RateLimited => {
+        BanClaim::RateLimited | BanClaim::Spaced { .. } => {
             crate::alarm::raise(
                 crate::alarm::AlarmKind::BanBudgetExhausted,
                 &format!("a {why} ban of provisional member {member_id} was refused by the ban rate limit"),
@@ -4159,7 +4195,7 @@ async fn reban_fallen_off(config: &Config, state: &ModerationState, roster: &Roo
         };
         match claim {
             BanClaim::Claimed => {}
-            BanClaim::RateLimited => {
+            BanClaim::RateLimited | BanClaim::Spaced { .. } => {
                 crate::alarm::raise(
                     crate::alarm::AlarmKind::BanBudgetExhausted,
                     &format!("a re-ban of {member_id} was refused by a ban limit"),
@@ -4390,7 +4426,7 @@ async fn claim_ban_with_retry(
     let mut delays = delays.iter();
     loop {
         let (claim, target, keyed) = claim_ban_for_member(config, state, pending).await?;
-        if claim == BanClaim::RateLimited
+        if matches!(claim, BanClaim::RateLimited | BanClaim::Spaced { .. })
             && target.class == crate::river_action::BanTargetClass::Unknown
         {
             if let Some(delay) = delays.next() {
@@ -4428,6 +4464,63 @@ fn release_if_not_applied(state: &ModerationState, pending: &PendingBan, error: 
     }
 }
 
+/// How often one ban waits for its turn when another ban goes first each time.
+/// The hourly cap normally ends the contest sooner.
+const MAX_BAN_WAITS: usize = 10;
+
+/// What one attempt at a severe ban came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SevereBan {
+    Executed,
+    /// Refused or failed; not to be tried again for this decision.
+    NotExecuted,
+    /// Refused only because another ban was just made; try again then.
+    WaitUntil(DateTime<Utc>),
+}
+
+/// `enforce_severe_ban`, except that a ban refused only by the spacing between
+/// full-member bans is made when the spacing allows it. The wait runs in a task
+/// of its own, so it holds no classification slot, and each attempt repeats
+/// every check (a message deleted meanwhile bans nobody). The wait is lost if
+/// the service stops; the ban audit then shows the refusal.
+async fn enforce_severe_ban_or_wait(
+    config: &Arc<Config>,
+    state: &Arc<ModerationState>,
+    audits: &RuntimeAudits,
+    decision: &DecisionAuditRecord,
+) -> Result<()> {
+    let SevereBan::WaitUntil(mut wake) =
+        attempt_severe_ban(config, state, &audits.bans, decision, true).await?
+    else {
+        return Ok(());
+    };
+    let (config, state, audit, decision) = (
+        config.clone(),
+        state.clone(),
+        audits.bans.clone(),
+        decision.clone(),
+    );
+    tokio::spawn(async move {
+        for waits_left in (0..MAX_BAN_WAITS).rev() {
+            tokio::time::sleep((wake - Utc::now()).to_std().unwrap_or_default()).await;
+            match attempt_severe_ban(&config, &state, &audit, &decision, waits_left > 0).await {
+                Ok(SevereBan::WaitUntil(next)) => wake = next,
+                Ok(SevereBan::Executed | SevereBan::NotExecuted) => return,
+                Err(error) => {
+                    tracing::error!(
+                        decision_id = %decision.decision_id,
+                        member_id = %decision.trigger.author_id,
+                        error = %format!("{error:#}"),
+                        "a ban that waited for its turn failed"
+                    );
+                    return;
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 /// Returns whether the member was actually removed. `Ok(false)` covers every
 /// refusal (protected member, changed or deleted trigger, failed preflight, a
 /// ban already claimed, the rate limits) as well as a failed ban.
@@ -4437,6 +4530,18 @@ async fn enforce_severe_ban(
     audit: &AuditLog,
     decision: &DecisionAuditRecord,
 ) -> Result<bool> {
+    Ok(attempt_severe_ban(config, state, audit, decision, false).await? == SevereBan::Executed)
+}
+
+/// One attempt. With `may_wait`, a ban refused only by the spacing answers
+/// `WaitUntil` and raises no alarm, because the caller tries again.
+async fn attempt_severe_ban(
+    config: &Config,
+    state: &ModerationState,
+    audit: &AuditLog,
+    decision: &DecisionAuditRecord,
+    may_wait: bool,
+) -> Result<SevereBan> {
     let member_id = &decision.trigger.author_id;
     // A protection: holds on a pinned key or a configured label, even when
     // the label is shared or the key is unknown.
@@ -4449,7 +4554,7 @@ async fn enforce_severe_ban(
             member_id,
             "automatic ban refused for protected identity"
         );
-        return Ok(false);
+        return Ok(SevereBan::NotExecuted);
     }
 
     if !state.message_is_current(
@@ -4469,7 +4574,7 @@ async fn enforce_severe_ban(
             member_id,
             "automatic ban refused because trigger changed or was deleted"
         );
-        return Ok(false);
+        return Ok(SevereBan::NotExecuted);
     }
 
     let pending = PendingBan {
@@ -4502,7 +4607,7 @@ async fn enforce_severe_ban(
             error = %error_text,
             "ban preflight failed; no claim consumed, this member remains bannable"
         );
-        return Ok(false);
+        return Ok(SevereBan::NotExecuted);
     }
 
     // A member whose ban was just refused on a safety precondition is not
@@ -4515,7 +4620,7 @@ async fn enforce_severe_ban(
             member_id,
             "ban not attempted: this member's last ban was refused on a precondition and is cooling down"
         );
-        return Ok(false);
+        return Ok(SevereBan::NotExecuted);
     }
     let (claim, ban_target, keyed) = match claim_ban_with_retry(config, state, &pending).await {
         Ok(claimed) => claimed,
@@ -4528,7 +4633,7 @@ async fn enforce_severe_ban(
                 config.audit.max_context_messages,
                 config.audit.max_message_bytes,
             )?;
-            return Ok(false);
+            return Ok(SevereBan::NotExecuted);
         }
         Err(error) => return Err(error),
     };
@@ -4541,13 +4646,40 @@ async fn enforce_severe_ban(
                 member_id,
                 "automatic ban suppressed because this member was already claimed"
             );
-            return Ok(false);
+            return Ok(SevereBan::NotExecuted);
         }
-        BanClaim::RateLimited => {
+        BanClaim::Spaced { retry_at } if may_wait => {
+            let record = ban_record(
+                decision,
+                AuditOutcome::RateLimited,
+                Some(format!(
+                    "another ban was just made; trying again at {}",
+                    retry_at.to_rfc3339()
+                )),
+            );
+            audit.append_ban(
+                &record,
+                config.audit.max_context_messages,
+                config.audit.max_message_bytes,
+            )?;
+            tracing::warn!(
+                decision_id = %decision.decision_id,
+                member_id,
+                %retry_at,
+                "automatic ban waits for the spacing between bans"
+            );
+            return Ok(SevereBan::WaitUntil(retry_at));
+        }
+        BanClaim::RateLimited | BanClaim::Spaced { .. } => {
+            let limit = if claim == BanClaim::RateLimited {
+                "hourly, daily or per-key ban limit"
+            } else {
+                "spacing between bans"
+            };
             crate::alarm::raise(
                 crate::alarm::AlarmKind::BanBudgetExhausted,
                 &format!(
-                    "a ban of member {member_id} was refused by the ban rate limit; the member stays in the room"
+                    "a ban of member {member_id} was refused by the {limit}; the member stays in the room"
                 ),
             );
             let record = ban_record(decision, AuditOutcome::RateLimited, None);
@@ -4561,7 +4693,7 @@ async fn enforce_severe_ban(
                 member_id,
                 "automatic ban rate limited; human action required"
             );
-            return Ok(false);
+            return Ok(SevereBan::NotExecuted);
         }
         BanClaim::Claimed => {}
     }
@@ -4577,7 +4709,7 @@ async fn enforce_severe_ban(
         config.audit.max_message_bytes,
     )?;
 
-    let mut executed = false;
+    let mut outcome = SevereBan::NotExecuted;
     match send_ban(config, state, &pending, &ban_target).await {
         Ok(result) => {
             let record = ban_record(decision, AuditOutcome::Executed, Some(result));
@@ -4596,7 +4728,7 @@ async fn enforce_severe_ban(
                 member == member_id
             })
             .await;
-            executed = true;
+            outcome = SevereBan::Executed;
         }
         Err(error) => {
             let error_text = format!("{error:#}");
@@ -4617,7 +4749,7 @@ async fn enforce_severe_ban(
             );
         }
     }
-    Ok(executed)
+    Ok(outcome)
 }
 
 fn ban_record(
@@ -7216,7 +7348,7 @@ async fn enforce_impersonation_deadline(
     };
     match claim_result {
         Ok(BanClaim::Claimed) => {}
-        Ok(BanClaim::RateLimited) => {
+        Ok(BanClaim::RateLimited | BanClaim::Spaced { .. }) => {
             crate::alarm::raise(
                 crate::alarm::AlarmKind::BanBudgetExhausted,
                 &format!(
@@ -10565,7 +10697,11 @@ mod tests {
             "claim_ban_for_member(",
         );
         assert!(deadline.contains("Ok(BanClaim::Claimed)=>{}"));
-        gate_returns(&deadline, "Ok(BanClaim::RateLimited)=>{", "send_ban(");
+        gate_returns(
+            &deadline,
+            "Ok(BanClaim::RateLimited|BanClaim::Spaced{..})=>{",
+            "send_ban(",
+        );
         gate_returns(&deadline, "Ok(BanClaim::AlreadyPending)=>{", "send_ban(");
         gate_returns(
             &deadline,
@@ -17228,6 +17364,212 @@ esac
             assert_eq!(claim("FRESH002"), BanClaim::Claimed);
             // Sponsored 8 days ago: the window is over.
             assert_eq!(claim("STALE001"), BanClaim::RateLimited);
+        }
+
+        /// Record that the bot first saw `id` this long ago.
+        fn seen_since(rig: &Rig, id: &str, ago: Duration) {
+            let members = rig.state.members().unwrap();
+            if !members.is_bootstrapped(OWNER).unwrap() {
+                members
+                    .bootstrap_room(OWNER, ["FOUNDER1".to_string()], Utc::now())
+                    .unwrap();
+                members
+                    .snapshot_roster(OWNER, [("FOUNDER1".into(), "KEYFOUNDER1".into())])
+                    .unwrap();
+            }
+            members
+                .observe(OWNER, id, Some(&format!("KEY{id}")), Utc::now() - ago)
+                .unwrap();
+        }
+
+        fn claim_full(rig: &Rig, id: &str, key: Option<String>) -> BanClaim {
+            let pending = PendingBan {
+                room_owner: OWNER.into(),
+                member_id: id.into(),
+                verifying_key: key,
+                decision_id: format!("d-{id}"),
+                created_at: Utc::now(),
+            };
+            claim_for_target(
+                &rig.config,
+                &rig.state,
+                &pending,
+                crate::river_action::BanTargetClass::Full,
+                None,
+                Utc::now(),
+            )
+            .unwrap()
+        }
+
+        /// A full member first seen less than a day ago is banned on the
+        /// provisional budget, with no spacing. Everyone else keeps the
+        /// full-member limits: a day-old account, a founding member, one the
+        /// bot has no record of, and one whose key is not known.
+        #[tokio::test]
+        async fn accounts_less_than_a_day_old_use_the_fast_budget() {
+            let mut rig = rig(Vec::new());
+            rig.config.policy.bans_per_hour = 1;
+            rig.config.policy.bans_per_day = 1;
+            rig.config.policy.provisional_bans_per_hour = 3;
+            rig.config.policy.provisional_bans_per_day = 3;
+            let key = |id: &str| Some(format!("KEY{id}"));
+            for id in ["DAYOLD01", "DAYOLD02"] {
+                seen_since(&rig, id, Duration::hours(24));
+            }
+            for id in ["NEWAAAA1", "NEWAAAA3", "NEWAAAA4"] {
+                seen_since(&rig, id, Duration::minutes(5));
+            }
+            let nearly_a_day = Duration::hours(24) - Duration::minutes(1);
+            seen_since(&rig, "NEWAAAA2", nearly_a_day);
+            assert_eq!(
+                claim_full(&rig, "DAYOLD01", key("DAYOLD01")),
+                BanClaim::Claimed
+            );
+            for id in ["DAYOLD02", "FOUNDER1", "NORECORD"] {
+                assert_eq!(claim_full(&rig, id, key(id)), BanClaim::RateLimited, "{id}");
+            }
+            assert_eq!(
+                claim_full(&rig, "NEWAAAA1", None),
+                BanClaim::RateLimited,
+                "no key, no known age"
+            );
+            // The established budget is spent; the newcomers' own is not, and
+            // they go back to back until it is.
+            for id in ["NEWAAAA1", "NEWAAAA2", "NEWAAAA3"] {
+                assert_eq!(claim_full(&rig, id, key(id)), BanClaim::Claimed, "{id}");
+            }
+            assert_eq!(
+                claim_full(&rig, "NEWAAAA4", key("NEWAAAA4")),
+                BanClaim::RateLimited,
+                "the fast budget is bounded too"
+            );
+        }
+
+        /// Bans of new accounts do not use up the established members' limits.
+        #[tokio::test]
+        async fn bans_of_new_accounts_leave_the_established_budget_alone() {
+            let rig = rig(Vec::new());
+            for n in 0..8 {
+                let id = format!("NEWBBBB{n}");
+                seen_since(&rig, &id, Duration::minutes(5));
+                let key = Some(format!("KEY{id}"));
+                assert_eq!(claim_full(&rig, &id, key), BanClaim::Claimed, "{id}");
+            }
+            seen_since(&rig, "OLDBBBBB", Duration::days(3));
+            let key = Some("KEYOLDBBBBB".to_string());
+            assert_eq!(claim_full(&rig, "OLDBBBBB", key), BanClaim::Claimed);
+        }
+
+        /// The whole ban path: with the established budget spent, every member
+        /// of a wave of new accounts is still removed.
+        #[tokio::test]
+        async fn a_wave_of_new_accounts_is_removed_back_to_back() {
+            let mut rig = rig(Vec::new());
+            rig.config.policy.bans_per_hour = 1;
+            rig.config.policy.bans_per_day = 1;
+            let audit = audit_log(&rig);
+            let wave = ["WAVEAAA1", "WAVEAAA2", "WAVEAAA3", "WAVEAAA4"];
+            let rows: Vec<_> = wave.iter().map(|id| (*id, false)).collect();
+            set_members(&rig, &rows);
+            for id in wave {
+                seen_since(&rig, id, Duration::minutes(5));
+                let decision = severe_decision(&rig, id);
+                assert!(
+                    enforce_severe_ban(&rig.config, &rig.state, &audit, &decision)
+                        .await
+                        .unwrap(),
+                    "{id}"
+                );
+            }
+            assert_eq!(rig.calls_matching("member ban").len(), wave.len());
+        }
+
+        /// Two bans of established members a moment apart, through the path a
+        /// judged message takes. `between` runs while the second one waits.
+        /// Returns how many were made at once, the ban audit once it contains
+        /// `end` this many times, and the alarms raised.
+        async fn two_established_bans(
+            per_hour: u64,
+            between: impl FnOnce(&ModerationState),
+            end: (&str, usize),
+        ) -> (usize, String, u64) {
+            let mut rig = rig(Vec::new());
+            rig.config.policy.ban_global_interval_seconds = 5;
+            rig.config.policy.bans_per_hour = per_hour;
+            set_members(&rig, &[("FULLAAAA", false), ("FULLBBBB", false)]);
+            let decisions = [
+                severe_decision(&rig, "FULLAAAA"),
+                severe_decision(&rig, "FULLBBBB"),
+            ];
+            let audits = RuntimeAudits {
+                decisions: Arc::new(
+                    DecisionAuditLog::open(&rig._dir.path().join("decisions.jsonl")).unwrap(),
+                ),
+                bans: Arc::new(audit_log(&rig)),
+                fallback_bans: Arc::default(),
+            };
+            let Rig {
+                _dir,
+                config,
+                state,
+                ..
+            } = rig;
+            let (config, state) = (Arc::new(config), Arc::new(state));
+            let audit = || std::fs::read_to_string(_dir.path().join("ban-audit.jsonl")).unwrap();
+            for decision in &decisions {
+                enforce_severe_ban_or_wait(&config, &state, &audits, decision)
+                    .await
+                    .unwrap();
+            }
+            let at_once = audit().matches(EXECUTED).count();
+            between(&state);
+            for _ in 0..300 {
+                if audit().matches(end.0).count() >= end.1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            (
+                at_once,
+                audit(),
+                alarm_count(crate::alarm::AlarmKind::BanBudgetExhausted),
+            )
+        }
+
+        const EXECUTED: &str = "\"outcome\":\"executed\"";
+
+        #[tokio::test]
+        async fn a_ban_refused_only_by_the_spacing_is_made_when_it_ends() {
+            let (at_once, audit, alarms) = two_established_bans(5, |_| {}, (EXECUTED, 2)).await;
+            assert_eq!(at_once, 1, "the second one waits");
+            assert_eq!(audit.matches(EXECUTED).count(), 2, "{audit}");
+            assert_eq!(audit.matches("trying again at").count(), 1, "{audit}");
+            assert_eq!(alarms, 0);
+        }
+
+        /// The checks are made again after the wait.
+        #[tokio::test]
+        async fn a_waiting_ban_is_dropped_when_its_message_is_deleted() {
+            let delete = |state: &ModerationState| {
+                state
+                    .record_deletion(OWNER, "msg-FULLBBBB", Utc::now())
+                    .unwrap();
+            };
+            let refused = "refused_changed_or_deleted_message";
+            let (_, audit, _) = two_established_bans(5, delete, (refused, 1)).await;
+            assert!(audit.contains(refused), "{audit}");
+            assert_eq!(audit.matches(EXECUTED).count(), 1, "{audit}");
+        }
+
+        /// The hourly cap is no matter of waiting: refused at once, with an alarm.
+        #[tokio::test]
+        async fn a_ban_over_the_hourly_cap_does_not_wait() {
+            let (at_once, audit, alarms) =
+                two_established_bans(1, |_| {}, ("rate_limited", 1)).await;
+            assert_eq!(at_once, 1);
+            assert!(audit.contains("rate_limited"), "{audit}");
+            assert!(!audit.contains("trying again at"), "{audit}");
+            assert_eq!(alarms, 1);
         }
 
         /// The ban fell off the room's capped list: the member is back in the

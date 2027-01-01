@@ -783,7 +783,7 @@ The trusted action path:
 3. rejects protected identities, the Room Owner, its own identities, and ambiguous short IDs;
 4. fetches fresh room state before acting;
 5. recomputes authorization and the complete ban removal set;
-6. enforces independent warning and ban rate limits;
+6. enforces independent warning and ban rate limits (a ban of an account the bot first saw less than 24 hours ago uses the larger provisional budget: a wave of new spam accounts is removed quickly, at the cost that up to that budget of newcomers could be removed by mistake before the limit stops it; age is counted by full key from the bot's own first observation, and an account of unknown age keeps the stricter limits);
 7. uses fixed, operator-reviewed warning text; and
 8. records an idempotency key before submitting an action.
 
