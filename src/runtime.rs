@@ -18493,6 +18493,48 @@ esac
             );
         }
 
+        /// Fill the stored history with the longest messages, in the characters
+        /// that take the most room in a record, from another member.
+        fn fill_history(live: &Live) {
+            for n in 0..25 {
+                let at = live.base - Duration::seconds(100 - n);
+                let message = VerifiedMessage {
+                    message_id: format!("OLDTIMER-{n}"),
+                    room_owner: OWNER.into(),
+                    author_id: "OLDTIMER".into(),
+                    nickname: "old-timer".into(),
+                    content: "\u{1}".repeat(4096),
+                    author_claimed_at: at,
+                    first_observed_at: at,
+                    edited: false,
+                    reply_to_message_id: None,
+                    reply_to_author_id: None,
+                    mentions: None,
+                    author_verifying_key: Some("KEYOLDTIMER".into()),
+                };
+                live.state.record_message(message, 100, 4096).unwrap();
+            }
+        }
+
+        /// The size of the surrounding conversation never costs a judgment its
+        /// record or its action, whoever decided it.
+        #[tokio::test]
+        async fn a_bulky_history_does_not_stop_a_ban() {
+            let live = Live::scripted(&[("PROVAAAA", true)], &["ban:abuse", "ban:abuse"]).await;
+            fill_history(&live);
+            live.send("PROVAAAA", 0, "buy my coins now, link in bio", 0, 0)
+                .await;
+            let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
+            assert_eq!(decisions.len(), 1);
+            assert_eq!(decisions[0]["decided_action"], "ban");
+            assert_eq!(live.bans(), 1);
+
+            let live = Live::new(&[("PROVAAAA", true)], true).await;
+            fill_history(&live);
+            live.after_silence();
+            assert_eq!(live.flood("PROVAAAA", 0, 10, &plain).await, Some(4));
+        }
+
         /// High-signal messages are routed to the general lane. Their author is
         /// still removed when the model has no verdict: the fallback does not
         /// depend on the lane.

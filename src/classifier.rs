@@ -196,10 +196,10 @@ fn label_is_human_moderator(member_id: &str, input: &PayloadInput<'_>) -> bool {
 
 /// Construct the model's view of a message. Oldest context is removed until the
 /// serialized payload fits `max_bytes`. The target is never truncated, modified
-/// or refused: `max_bytes` limits context only, and the target's own size is
-/// already bounded by `audit.max_message_bytes`. What JSON escaping adds to the
-/// target is not counted, so a message that escapes badly keeps the context a
-/// plain message of the same length would have.
+/// or refused: `max_bytes` limits context only. The target is bounded before it
+/// gets here, its content by `audit.max_message_bytes` and its nickname by the
+/// room. What JSON escaping adds to either is not counted, so a message that
+/// escapes badly keeps the context a plain one of the same length would have.
 pub fn build_payload(input: PayloadInput<'_>, max_bytes: usize) -> Result<Vec<u8>> {
     let mut aliases = HashMap::<String, String>::new();
     aliases.insert(input.target.author_id.clone(), "target".into());
@@ -277,9 +277,12 @@ pub fn build_payload(input: PayloadInput<'_>, max_bytes: usize) -> Result<Vec<u8
         },
     };
 
-    let content = &payload.untrusted_data.target_message.content;
-    let escaping = serde_json::to_vec(content)?.len() - content.len();
-    let max_bytes = max_bytes.saturating_add(escaping);
+    let target = &payload.untrusted_data.target_message;
+    let mut max_bytes = max_bytes;
+    for text in [&target.content, &target.nickname] {
+        let escaping = serde_json::to_vec(text)?.len() - text.len();
+        max_bytes = max_bytes.saturating_add(escaping);
+    }
     loop {
         let encoded = serde_json::to_vec(&payload)?;
         if encoded.len() <= max_bytes || payload.untrusted_data.context.is_empty() {

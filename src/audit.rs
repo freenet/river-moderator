@@ -22,6 +22,35 @@ use crate::{
 pub const AUDIT_SCHEMA_VERSION: u32 = 2;
 pub const DECISION_AUDIT_SCHEMA_VERSION: u32 = 2;
 
+/// Above this size a record loses its oldest context messages.
+const MAX_RECORD_BYTES: usize = 256 * 1024;
+
+/// Encode a record, dropping its oldest context until it fits
+/// [`MAX_RECORD_BYTES`]. Never an error for size: nothing is enforced without
+/// its record, so refusing one would let the offence go. The trigger is always
+/// kept whole; its content is bounded by `audit.max_message_bytes`.
+fn encode_bounded<R: Clone + Serialize>(
+    record: &R,
+    context: fn(&mut R) -> &mut Vec<VerifiedMessage>,
+) -> Result<Vec<u8>> {
+    let mut encoded = serde_json::to_vec(record)?;
+    if encoded.len() <= MAX_RECORD_BYTES {
+        return Ok(encoded);
+    }
+    let mut record = record.clone();
+    let mut dropped = 0usize;
+    while encoded.len() > MAX_RECORD_BYTES && !context(&mut record).is_empty() {
+        context(&mut record).remove(0);
+        dropped += 1;
+        encoded = serde_json::to_vec(&record)?;
+    }
+    tracing::warn!(
+        dropped,
+        "audit record was too large; its oldest context messages were left out"
+    );
+    Ok(encoded)
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionAuditRecord {
@@ -253,11 +282,7 @@ impl AuditLog {
         max_message_bytes: usize,
     ) -> Result<()> {
         record.validate(max_context_messages, max_message_bytes)?;
-        let mut encoded = serde_json::to_vec(record)?;
-        anyhow::ensure!(
-            encoded.len() <= 256 * 1024,
-            "encoded audit record exceeds hard limit"
-        );
+        let mut encoded = encode_bounded(record, |record| &mut record.context)?;
         encoded.push(b'\n');
         let mut file = self
             .file
@@ -305,11 +330,7 @@ impl DecisionAuditLog {
         max_message_bytes: usize,
     ) -> Result<()> {
         record.validate(max_context_messages, max_message_bytes)?;
-        let mut encoded = serde_json::to_vec(record)?;
-        anyhow::ensure!(
-            encoded.len() <= 256 * 1024,
-            "encoded decision audit record exceeds hard limit"
-        );
+        let mut encoded = encode_bounded(record, |record| &mut record.context)?;
         encoded.push(b'\n');
         let mut file = self
             .file
@@ -419,6 +440,35 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    /// A record too large to write whole loses its oldest context, and only
+    /// that; a trigger that is too large by itself is still written.
+    #[test]
+    fn an_oversized_record_keeps_its_trigger_and_newest_context() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        let mut large = record();
+        large.context = (0..20)
+            .map(|n| VerifiedMessage {
+                message_id: format!("context-{n}"),
+                content: "\u{1}".repeat(4096),
+                ..message()
+            })
+            .collect();
+        log.append_ban(&large, 20, 4096).unwrap();
+        let mut huge = large.clone();
+        huge.trigger.content = "\u{1}".repeat(MAX_RECORD_BYTES);
+        huge.context.clear();
+        assert!(encode_bounded(&huge, |r| &mut r.context).unwrap().len() > MAX_RECORD_BYTES);
+
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_RECORD_BYTES as u64 + 1);
+        let written = AuditLog::read_all(&path).unwrap().remove(0);
+        assert_eq!(written.trigger, large.trigger);
+        let kept = written.context.len();
+        assert!((1..20).contains(&kept), "{kept}");
+        assert_eq!(written.context, large.context[20 - kept..]);
     }
 
     #[test]
