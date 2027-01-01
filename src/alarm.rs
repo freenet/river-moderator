@@ -85,6 +85,10 @@ pub enum AlarmKind {
     /// A banned key came back as a full member invited through a member the bot
     /// sponsored; its abuse record was kept.
     BannedKeyReinvitedBySponsored,
+    /// A full member the bot banned before is in the room, with no ban on the
+    /// room's list, and is up for moderation again, and the bot cannot tell whether
+    /// someone let them back in on purpose. It does not ban them; a human must.
+    ReturnedMemberNotBanned,
     /// A configured protected or service id or key does not match the room: no
     /// row for it, a label listed under more than one key, or a pinned key that
     /// is not listed. The identity stays protected.

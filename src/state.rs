@@ -2537,6 +2537,13 @@ impl ModerationState {
         Ok(())
     }
 
+    /// The ban claim for this member, under either marker form.
+    pub fn ban_claim(&self, room_owner: &str, member_id: &str) -> Result<Option<PendingBan>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(PENDING_BANS)?;
+        Ok(find_marker(&table, room_owner, member_id)?.map(|(_, claim)| claim))
+    }
+
     /// Is there a ban claim for this member, under either marker form?
     pub fn has_pending_ban(
         &self,
@@ -2544,9 +2551,7 @@ impl ModerationState {
         member_id: &str,
         _verifying_key: Option<&str>,
     ) -> Result<bool> {
-        let read = self.database.begin_read()?;
-        let table = read.open_table(PENDING_BANS)?;
-        Ok(find_marker(&table, room_owner, member_id)?.is_some())
+        Ok(self.ban_claim(room_owner, member_id)?.is_some())
     }
 
     /// Forget a banned-key record: the operator override, and the automatic

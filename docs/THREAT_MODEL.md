@@ -863,6 +863,16 @@ Residual risks, stated plainly:
   reappears as a full member through a bot-sponsored subtree keeps its abuse
   record (`banned_key_reinvited_by_sponsored`), where an owner's re-invite still
   clears it.
+- **A banned full member who is in the room again.** The room's ban list is
+  capped, and River has no command that takes a ban back. When such a member is
+  up for a ban again and the room no longer lists the earlier one, the bot bans
+  them again only if they are on the membership it banned: banned as a full
+  member, and with the same inviter, by full key, as at the ban. They are not
+  banned on sight. In every other case (another inviter, sponsored since, no
+  inviter key known, `banned_key_overrides`) someone may have let them in on
+  purpose, so the bot does not ban them and raises `returned_member_not_banned`,
+  once a day per member, for a human to decide. The same inviter admitting the
+  same key once more cannot be told from the old membership.
 - **The inviter alert is an alarm only.** The bot never bans an inviter. It
   also depends on knowing inviters, which it reads from `invited_by` in
   `riverctl member list` (absent before the riverctl release containing
