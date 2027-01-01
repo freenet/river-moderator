@@ -5482,8 +5482,9 @@ async fn begin_reaction_enforcement(
         ..pending
     };
     if !state.advance_timestamp_enforcement(&stored)? {
-        // The message was deleted while the notice was being sent, before the
-        // record knew the notice's ID. Take it down here, or nothing would.
+        // The record went while the notice was being sent, before it knew the
+        // notice's ID: the sweep resolved it, or took it with the member's
+        // others after a ban. Take the notice down here, or nothing would.
         withdraw_offence(config, state, &stored).await;
         return Ok(());
     }
@@ -22376,19 +22377,20 @@ esac
             assert_eq!(left[0].reason, SelfDeleteReason::EmbeddedImage);
         }
 
-        /// The reacted-to message is deleted while the notice is being sent:
-        /// the notice comes down and no record is left behind.
+        /// The record is taken while the notice is being sent (the sweep runs
+        /// alongside the event loop): the notice comes down and no record is
+        /// left behind.
         #[tokio::test]
         async fn a_reaction_resolved_during_the_send_retracts_its_notice() {
             let rig = rig(Vec::new());
             rig.flag("send_hold");
-            let delete_during_send = async {
+            let taken_during_send = async {
                 while rig.calls_matching("message send").is_empty() {
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
                 let taken = rig
                     .state
-                    .take_timestamp_enforcements_for_message(OWNER, "m")
+                    .take_timestamp_enforcements_for_member(OWNER, "REACTOR1")
                     .unwrap();
                 assert_eq!(taken.len(), 1);
                 assert_eq!(taken[0].warning_message_id, None);
@@ -22396,7 +22398,7 @@ esac
             };
             let (begun, ()) = tokio::join!(
                 begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", "REACTOR1"),
-                delete_during_send
+                taken_during_send
             );
             begun.unwrap();
             assert_eq!(deleted_ids(&rig), ["sent-1"]);

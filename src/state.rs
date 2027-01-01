@@ -5101,9 +5101,10 @@ mod tests {
         let first = reaction_pending("m", "reactor-1");
         let second = reaction_pending("m", "reactor-2");
         let own = flagged_pending("m", SelfDeleteReason::EmbeddedImage);
-        // A message whose ID merely starts the same.
+        // Other messages, whose keys sort before and after the reactions on m.
         let longer_id = reaction_pending("m2", "reactor-3");
-        for pending in [&first, &second, &own, &longer_id] {
+        let later_id = reaction_pending("n", "reactor-4");
+        for pending in [&first, &second, &own, &longer_id, &later_id] {
             assert!(state.schedule_timestamp_enforcement(pending).unwrap());
             assert!(!state.schedule_timestamp_enforcement(pending).unwrap());
         }
@@ -5124,7 +5125,8 @@ mod tests {
             [
                 pair("m", "member"),
                 pair("m", "reactor-2"),
-                pair("m2", "reactor-3")
+                pair("m2", "reactor-3"),
+                pair("n", "reactor-4")
             ]
         );
 
@@ -5144,7 +5146,10 @@ mod tests {
                 pair("reactor-2", "new-notice")
             ]
         );
-        assert_eq!(pending_members(&state), [pair("m2", "reactor-3")]);
+        assert_eq!(
+            pending_members(&state),
+            [pair("m2", "reactor-3"), pair("n", "reactor-4")]
+        );
     }
 
     /// A reaction record written under its message's key, as older versions

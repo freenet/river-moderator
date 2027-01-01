@@ -567,11 +567,14 @@ Residuals:
   schedules nor enforces ANY self-delete offence. It also refuses a config
   carrying the new keys. Empty `flagged_sites` on the new binary, wait for
   pending flagged records to resolve, then revert config and binary together;
-- rollback: a binary from before reactions had their own key cannot clear a
-  pending reaction record, so it would repeat the record's last action on every
-  sweep. Roll back when no non-emoji reaction is pending (each resolves within
-  `bad_reaction_grace_seconds`). Going forward, old records are re-keyed when
-  the database is opened.
+- rollback: a binary from before reactions had their own key looks for a
+  pending reaction under the reacted-to message's key. Unless it bans the
+  reactor, it never clears the record: it acts on it again every sweep,
+  schedules no other offence of that member except a flagged link, and clears
+  the message author's own record instead. Roll back when no non-emoji reaction
+  is pending (each normally resolves within `bad_reaction_grace_seconds`); if
+  one was, running the newer binary again clears it. Going forward, old
+  records are re-keyed when the database is opened.
 
 ### Invitations to the off-topic room
 
