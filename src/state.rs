@@ -760,7 +760,7 @@ struct ReportOutcome {
 
 /// How long after a reader reconnect its backlog can still be arriving.
 ///
-/// A reconnect starts riverctl with `--initial-messages 50`, which replays the
+/// A reconnect starts riverctl with `--initial-messages 1000`, which replays the
 /// room's recent messages as the first events on the stream. On the idle
 /// refresh that replay was observed about 50 ms after the reconnect (the
 /// duplicate-only replay was logged ~50 ms after reconnecting). 60 s is that
@@ -777,12 +777,12 @@ pub const BACKLOG_DELIVERY_SECONDS: i64 = 60;
 /// received, so its claimed time is at or after the reconnect, give or take
 /// the client's clock error. Backlog is by definition older: the reader was
 /// silent for at least the 30-minute idle timeout before it reconnected, or
-/// died, and replay covers the last 50 messages. 30 s is an allowance for
+/// died, and replay covers what the room still holds. 30 s is an allowance for
 /// client clock error larger than ordinary NTP drift, so a live message from a
 /// slightly slow clock is not discounted, while still far below the age of
 /// real backlog. The cost of a larger value is that backlog typed in the last
 /// seconds before the reconnect keeps unflagged counts, which is harmless
-/// because a few messages cannot inflate the counts by much.
+/// because few messages are typed in those seconds.
 pub const BACKLOG_CLAIM_SKEW_SECONDS: i64 = 30;
 
 /// Whether this message's rate counts may be inflated by a reader reconnect.
@@ -1313,36 +1313,33 @@ impl ModerationState {
         }))
     }
 
-    /// The messages the model sees around `current_message_id`: the room's
+    /// The messages the model sees around `current`: the room's
     /// newest and the author's own newest. Other members' join notices are not
     /// conversation, and a burst of them would push out what was said, so they
     /// do not count toward the room's share, except one the current message
-    /// replies to (a spam report finds its target here).
+    /// replies to (a spam report finds its target here). `current` itself need
+    /// not be in the history any more: in a long replay it can be pushed out
+    /// before it is judged.
     pub fn context(
         &self,
-        room_owner: &str,
-        current_message_id: &str,
+        current: &VerifiedMessage,
         room_messages: usize,
         author_messages: usize,
     ) -> Result<Vec<VerifiedMessage>> {
         let read = self.database.begin_read()?;
         let table = read.open_table(HISTORY)?;
-        let value = table.get(room_owner)?;
+        let value = table.get(current.room_owner.as_str())?;
         let history: Vec<VerifiedMessage> = value
             .as_ref()
             .map(|entry| serde_json::from_slice(entry.value()))
             .transpose()?
             .unwrap_or_default();
-        let current = history
-            .iter()
-            .find(|message| message.message_id == current_message_id)
-            .context("current message missing from history")?;
 
         let mut selected: Vec<VerifiedMessage> = history
             .iter()
             .rev()
             .filter(|message| {
-                message.message_id != current_message_id
+                message.message_id != current.message_id
                     && (!crate::runtime::is_routine_join_notice(message)
                         || current.reply_to_message_id.as_ref() == Some(&message.message_id))
             })
@@ -1354,7 +1351,7 @@ impl ModerationState {
                 .iter()
                 .rev()
                 .filter(|message| {
-                    message.message_id != current_message_id
+                    message.message_id != current.message_id
                         && message.author_id == current.author_id
                 })
                 .take(author_messages)
@@ -4103,6 +4100,15 @@ pub fn warning_group(category: Category) -> &'static str {
 mod tests {
     use super::*;
 
+    impl ModerationState {
+        /// `context` of a message of "room" that is still in its history.
+        fn context_of(&self, id: &str, room: usize, author: usize) -> Result<Vec<VerifiedMessage>> {
+            let history = self.room_history("room")?;
+            let current = history.iter().find(|m| m.message_id == id);
+            self.context(current.expect("in the history"), room, author)
+        }
+    }
+
     /// No log message in this file may carry a run of stray spaces.
     ///
     /// `cargo fmt` collapses a `\`-continued string literal onto one line and
@@ -5413,7 +5419,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(stored.mentions, Some(vec![nickname_span(3, 7)]));
-        let context = state.context("room", "other", 10, 0).unwrap();
+        let context = state.context_of("other", 10, 0).unwrap();
         assert_eq!(context[0].mentions, Some(vec![nickname_span(3, 7)]));
         assert_eq!(context[0].author_text(), "hi \u{FFFC}");
         // An edit without spans does not keep the old ones.
@@ -5553,7 +5559,7 @@ mod tests {
         second.author_id = "other".into();
         state.record_message(first, 100, 4096).unwrap();
         state.record_message(second, 100, 4096).unwrap();
-        let context = state.context("room", "m2", 10, 10).unwrap();
+        let context = state.context_of("m2", 10, 10).unwrap();
         let reloaded = context.iter().find(|m| m.message_id == "m1").unwrap();
         assert_eq!(reloaded.author_verifying_key.as_deref(), Some("KEYAUTHOR"));
         let direct = state
@@ -5597,7 +5603,7 @@ mod tests {
         state
             .record_message(message("now", "hi", at(9)), 100, 4096)
             .unwrap();
-        let context = state.context("room", "now", 10, 10).unwrap();
+        let context = state.context_of("now", 10, 10).unwrap();
         let mine = context.iter().filter(|m| m.message_id == "mine").count();
         assert_eq!(mine, 1, "{context:?}");
     }
@@ -5640,7 +5646,7 @@ mod tests {
             }
             state.record_message(item, 100, 4096).unwrap();
         }
-        let context = state.context("room", "m9", 3, 4).unwrap();
+        let context = state.context_of("m9", 3, 4).unwrap();
         assert!(context.len() >= 4);
         let mut ids: Vec<_> = context
             .iter()
@@ -5674,9 +5680,27 @@ mod tests {
         state
             .record_message(message("now", "hi", at(20)), 100, 4096)
             .unwrap();
-        let context = state.context("room", "now", 4, 2).unwrap();
+        let context = state.context_of("now", 4, 2).unwrap();
         let ids: Vec<_> = context.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(ids, ["talk1", "talk2", "talk3", "talk4"]);
+    }
+
+    /// In a long replay a held message can leave the history before it is
+    /// judged. It is still judged, with the messages around that remain.
+    #[test]
+    fn a_message_pushed_out_of_the_history_still_has_context() {
+        let dir = tempdir().unwrap();
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        let held = message("held", "first", at(1));
+        state.record_message(held.clone(), 2, 4096).unwrap();
+        for (id, second) in [("a", 2), ("b", 3)] {
+            state
+                .record_message(message(id, id, at(second)), 2, 4096)
+                .unwrap();
+        }
+        let context = state.context(&held, 10, 10).unwrap();
+        let ids: Vec<_> = context.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
     }
 
     /// Two join notices still reach the context: the author's own, because the
@@ -5698,7 +5722,7 @@ mod tests {
         let mut report = message("now", "spam", at(20));
         report.reply_to_message_id = Some("reported".into());
         state.record_message(report, 100, 4096).unwrap();
-        let context = state.context("room", "now", 10, 10).unwrap();
+        let context = state.context_of("now", 10, 10).unwrap();
         let ids: Vec<_> = context.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(ids, ["reported", "own"]);
     }

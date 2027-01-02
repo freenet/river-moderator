@@ -246,7 +246,7 @@ pub async fn run_moderator(config: Config) -> Result<()> {
         });
     }
 
-    let (sender, mut receiver) = mpsc::channel::<Queued>(config.limits.queue_depth);
+    let (sender, mut receiver) = moderation_queue(config.limits.queue_depth);
     let queue = sender.downgrade();
     let reader_config = config.clone();
     let reader_roster_inputs = roster_inputs.clone();
@@ -282,6 +282,7 @@ pub async fn run_moderator(config: Config) -> Result<()> {
         sponsor_trigger,
     };
 
+    let mut replay_check = ReplayCheck::default();
     loop {
         let queued = tokio::select! {
             queued = receiver.recv() => match queued {
@@ -307,6 +308,7 @@ pub async fn run_moderator(config: Config) -> Result<()> {
             event,
             received_at,
             reconnected_at,
+            replay_position,
         } = *received;
         match event {
             // The reader sends room changes to the roster task directly.
@@ -371,8 +373,13 @@ pub async fn run_moderator(config: Config) -> Result<()> {
                 // that scrolls out of the history before it is judged, must still
                 // block its author's sponsorship until it is judged.
                 note_for_sponsorship(&config, &state, &message);
-                let recorded =
-                    state.record_message(message, HISTORY_MESSAGES, config.audit.max_message_bytes);
+                let recorded = record_received(
+                    &state,
+                    &mut replay_check,
+                    replay_position,
+                    message,
+                    config.audit.max_message_bytes,
+                );
                 let (disposition, message) = match recorded {
                     Ok(pair) => pair,
                     Err(error) => {
@@ -578,11 +585,75 @@ const READER_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// How many recent messages a RECONNECT replays. The initial connection
 /// replays none.
 ///
-/// Sized against measured traffic -- about 200 messages a day, so roughly 8 an
-/// hour -- which makes 50 generous cover for a 30-minute gap and for a stall
-/// somewhat longer than that. Replays are deduplicated before any model call,
-/// so overshooting costs nothing and undershooting loses messages.
-const RECONNECT_BACKFILL_MESSAGES: u32 = 50;
+/// Meant to be more than a room retains, so a reconnect gets back everything
+/// the room still holds. The busiest room measured has 3,500 to 5,000 entries
+/// on a busy day, join notices included, and retains the newest 400 or so, which
+/// is then about two hours. Replays are deduplicated before any model call, so
+/// overshooting costs little and undershooting loses messages. The queue has
+/// room for a whole replay (`moderation_queue`), and a gap longer than the
+/// replay reaches is alarmed (`ReplayCheck`).
+const RECONNECT_BACKFILL_MESSAGES: u32 = 1000;
+
+/// How many of a replay's oldest messages `ReplayCheck` looks at. More than
+/// one, so a single message that was never recorded does not raise the alarm.
+const REPLAY_CHECKED: u32 = 10;
+
+/// The queue between the reader and the main loop: `queue_depth` for live
+/// events, and room for one whole replay on top, so a reconnect cannot fill it.
+fn moderation_queue(queue_depth: usize) -> (mpsc::Sender<Queued>, mpsc::Receiver<Queued>) {
+    mpsc::channel(queue_depth + RECONNECT_BACKFILL_MESSAGES as usize)
+}
+
+/// Notices when a replay did not reach back to what was already seen. A replay
+/// comes oldest first. If none of its oldest `REPLAY_CHECKED` messages was known,
+/// it starts after the gap did, and whatever was posted before it is lost: that
+/// is alarmed. Known is decided by message id. The room orders messages by their
+/// claimed time, which authors control, so a misdated message can hide a gap or
+/// suggest one: the alarm says "may".
+#[derive(Default)]
+struct ReplayCheck {
+    unknown: u32,
+}
+
+impl ReplayCheck {
+    /// `position` is `ReaderEvent::replay_position`.
+    fn observe(&mut self, position: Option<u32>, known: bool) {
+        let Some(position) = position else {
+            return;
+        };
+        if position == 0 {
+            self.unknown = 0;
+        }
+        if !known {
+            self.unknown += 1;
+        }
+        if position + 1 == REPLAY_CHECKED && self.unknown == REPLAY_CHECKED {
+            crate::alarm::record(
+                crate::alarm::AlarmKind::MessagesMaybeMissed,
+                &format!(
+                    "after a reconnect, none of the {REPLAY_CHECKED} oldest messages replayed had \
+                     been seen before; messages posted before them may have been missed and gone \
+                     unmoderated"
+                ),
+            );
+        }
+    }
+}
+
+/// Record a message from the reader, and check a replay's oldest messages on
+/// the way.
+fn record_received(
+    state: &ModerationState,
+    replay_check: &mut ReplayCheck,
+    replay_position: Option<u32>,
+    message: VerifiedMessage,
+    max_message_bytes: usize,
+) -> Result<(EventDisposition, VerifiedMessage)> {
+    let recorded = state.record_message(message, HISTORY_MESSAGES, max_message_bytes);
+    let known = matches!(&recorded, Ok((disposition, _)) if *disposition != EventDisposition::New);
+    replay_check.observe(replay_position, known);
+    recorded
+}
 
 type WaitUntil = Arc<
     dyn Fn(DateTime<Utc>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
@@ -742,6 +813,7 @@ impl Dispatch {
                 );
             }
         }
+        let with_a_replay = received_with_a_replay(received_at, reconnected_at);
         let late = self.late_bursts.observe(
             disposition,
             message.author_claimed_at,
@@ -799,6 +871,7 @@ impl Dispatch {
                 audits,
                 model,
                 counts_may_be_inflated,
+                with_a_replay,
                 message,
                 sponsor_trigger,
             )
@@ -822,12 +895,32 @@ fn next_reconnected_at(ended_in_failure: bool, now: DateTime<Utc>) -> Option<Dat
     ended_in_failure.then_some(now)
 }
 
+/// For this long after a reconnect, when a message was received says nothing
+/// about how fast its author types: the time a replay can take to arrive, and
+/// then the minute the newcomer fallback counts over.
+const REPLAY_SETTLES_SECONDS: i64 = crate::state::BACKLOG_DELIVERY_SECONDS + 60;
+
+/// Whether a message was received within `REPLAY_SETTLES_SECONDS` of a
+/// reconnect that followed a reader failure (`next_reconnected_at`), which no
+/// member can cause. Claimed times play no part.
+fn received_with_a_replay(
+    received_at: DateTime<Utc>,
+    reconnected_at: Option<DateTime<Utc>>,
+) -> bool {
+    reconnected_at.is_some_and(|at| {
+        received_at.signed_duration_since(at) <= Duration::seconds(REPLAY_SETTLES_SECONDS)
+    })
+}
+
 /// One event from the reader, stamped when the reader received it.
 struct ReaderEvent {
     event: RoomEvent,
     received_at: DateTime<Utc>,
     /// When the connection that delivered it was made, if it was a reconnect.
     reconnected_at: Option<DateTime<Utc>>,
+    /// Its place, from 0, among the first `REPLAY_CHECKED` messages after a
+    /// reconnect, which is where the replay starts; `None` for everything else.
+    replay_position: Option<u32>,
 }
 
 /// The roster task ended while the service runs: alarm, and give the error
@@ -869,6 +962,9 @@ enum ConnectionEnd {
 /// `Resync`, since the stream reports changes from its start only, and a room
 /// change that cannot be parsed asks for another. Messages go to the
 /// moderation queue as before, dropped with an alarm when it is full.
+///
+/// `replays`: this connection asked for recent messages back, so its first
+/// ones are numbered for `ReplayCheck`.
 #[allow(clippy::too_many_arguments)]
 async fn pump_connection<R: tokio::io::AsyncBufRead + Unpin>(
     stream: &mut R,
@@ -878,10 +974,12 @@ async fn pump_connection<R: tokio::io::AsyncBufRead + Unpin>(
     sender: &mpsc::Sender<Queued>,
     roster_inputs: &mpsc::UnboundedSender<RosterInput>,
     reconnected_at: Option<DateTime<Utc>>,
+    replays: bool,
 ) -> ConnectionEnd {
     if roster_inputs.send(RosterInput::Resync).is_err() {
         return ConnectionEnd::Closed;
     }
+    let mut messages = 0;
     loop {
         match tokio::time::timeout(
             idle_timeout,
@@ -899,10 +997,16 @@ async fn pump_connection<R: tokio::io::AsyncBufRead + Unpin>(
                 }
             }
             Ok(Ok(Some(event))) => {
+                let mut replay_position = None;
+                if replays && messages < REPLAY_CHECKED && matches!(event, RoomEvent::Message(_)) {
+                    replay_position = Some(messages);
+                    messages += 1;
+                }
                 match sender.try_send(Queued::Event(Box::new(ReaderEvent {
                     event,
                     received_at: Utc::now(),
                     reconnected_at,
+                    replay_position,
                 }))) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(_)) => {
@@ -995,11 +1099,8 @@ async fn reader_loop(
             tracing::error!(error = %format!("{error:#}"), "River reader stopped");
             return;
         }
-        match spawn_reader(
-            &config.river,
-            &config.room.owner_verifying_key,
-            std::mem::replace(&mut backfill, RECONNECT_BACKFILL_MESSAGES),
-        ) {
+        let replay = std::mem::replace(&mut backfill, RECONNECT_BACKFILL_MESSAGES);
+        match spawn_reader(&config.river, &config.room.owner_verifying_key, replay) {
             Ok(mut reader) => {
                 tracing::info!(riverctl_pid = reader.process_id(), "River reader connected");
                 match pump_connection(
@@ -1010,6 +1111,7 @@ async fn reader_loop(
                     &sender,
                     &roster_inputs,
                     reconnected_at,
+                    replay > 0,
                 )
                 .await
                 {
@@ -2196,12 +2298,12 @@ async fn process_message(
     audits: RuntimeAudits,
     model: Arc<OpenAiModelClient>,
     counts_may_be_inflated: bool,
+    with_a_replay: bool,
     incoming_message: VerifiedMessage,
     sponsor_trigger: crate::sponsor::SweepTrigger,
 ) -> Result<()> {
     let incoming_context = state.context(
-        &incoming_message.room_owner,
-        &incoming_message.message_id,
+        &incoming_message,
         config
             .audit
             .max_context_messages
@@ -2239,8 +2341,7 @@ async fn process_message(
     let message = report_target.unwrap_or_else(|| incoming_message.clone());
     let context = if is_report {
         state.context(
-            &message.room_owner,
-            &message.message_id,
+            &message,
             config
                 .audit
                 .max_context_messages
@@ -2575,9 +2676,9 @@ async fn process_message(
         // "never arrived", and reports a stall whenever such a member is the last
         // to speak. That fired for a message from the project lead.
         //
-        // Volume is one line per ordinary message: roughly 200 a day at the
-        // room's measured traffic (see RECONNECT_BACKFILL_MESSAGES). That is a
-        // normal day, NOT a ceiling. A member posting just under the high-signal
+        // Volume is one line per ordinary message: at most a few thousand a day
+        // at the room's measured traffic (see RECONNECT_BACKFILL_MESSAGES). That
+        // is a busy day, NOT a ceiling. A member posting just under the high-signal
         // threshold could reach tens of thousands a day, still far below
         // journald's default rate limit; if that limit were ever hit, dropped
         // receipt lines would bring back the false "behind the room" alarm during
@@ -2672,7 +2773,18 @@ async fn process_message(
         context: &context,
         tenure: &tenure,
         signals: &signals,
-        counts: crate::newcomer_fallback::count_author_messages(&message, &context),
+        // A replay delivers what an author wrote over hours within a second, so
+        // it is not counted as a burst or as repeats. `counts_may_be_inflated`
+        // is no substitute: it rests on claimed times.
+        counts: if with_a_replay {
+            crate::newcomer_fallback::Counts {
+                in_10_seconds: 1,
+                in_1_minute: 1,
+                duplicates: 0,
+            }
+        } else {
+            crate::newcomer_fallback::count_author_messages(&message, &context)
+        },
         budget: budget_report,
         name_is_protected_identity: nickname_flag == Some(NameFlag::ProtectedIdentity.wire()),
         first_opinion: None,
@@ -11304,6 +11416,9 @@ mod tests {
              whatever was posted while the subscription was being replaced"
         );
 
+        // More than the 400 or so messages the busiest room retains.
+        const { assert!(RECONNECT_BACKFILL_MESSAGES >= 500) };
+
         // And it must not be an ERROR. On this room the longest measured gap
         // between messages is over four hours, so an elapsed idle window
         // usually means nothing is happening.
@@ -17461,9 +17576,7 @@ esac
             let note = run
                 .find("note_for_sponsorship(&config,&state,&message);")
                 .expect("noted");
-            let store = run
-                .find("state.record_message(message,HISTORY_MESSAGES")
-                .expect("stored");
+            let store = run.find("record_received(&state,").expect("stored");
             assert!(note < store);
         }
 
@@ -18851,6 +18964,7 @@ esac
                     self.audits.clone(),
                     self.model.clone(),
                     self.inflated.get(),
+                    false,
                     message,
                     self.sponsor_trigger.clone(),
                 )
@@ -18889,6 +19003,7 @@ esac
                         self.audits.clone(),
                         self.model.clone(),
                         self.inflated.get(),
+                        false,
                         message,
                         self.sponsor_trigger.clone(),
                     )));
@@ -18980,6 +19095,7 @@ esac
                     self.budgets.clone(),
                     self.audits.clone(),
                     self.model.clone(),
+                    false,
                     false,
                     message,
                     self.sponsor_trigger.clone(),
@@ -19194,6 +19310,7 @@ esac
                     self.audits.clone(),
                     self.model.clone(),
                     self.inflated.get(),
+                    false,
                     message,
                     self.sponsor_trigger.clone(),
                 )
@@ -19896,6 +20013,68 @@ esac
             });
             live.after_silence();
             assert_eq!(live.flood("PROVAAAA", 0, 10, &plain).await, Some(6));
+        }
+
+        /// What a newcomer wrote over hours arrives at once in the replay after
+        /// a reader failure. With the model down that is not a burst, for the
+        /// messages replayed or for a live one that follows them, until the
+        /// replay has settled. Without a reconnect the same messages are one.
+        #[tokio::test]
+        async fn a_replay_is_not_a_burst_to_the_fallback() {
+            for (since_reconnect, banned) in [
+                (Some(5), false),
+                (Some(REPLAY_SETTLES_SECONDS), false),
+                (Some(REPLAY_SETTLES_SECONDS + 1), true),
+                (None, true),
+            ] {
+                let live = Live::new(&[("PROVAAAA", true)], false).await;
+                let (queue, _receiver) = mpsc::channel::<Queued>(8);
+                let concurrency = Arc::new(Semaphore::new(1));
+                let dispatch = Dispatch {
+                    config: live.config.clone(),
+                    state: live.state.clone(),
+                    members: live.members.clone(),
+                    roster: live.roster.clone(),
+                    budgets: live.budgets.clone(),
+                    audits: live.audits.clone(),
+                    model: live.model.clone(),
+                    concurrency: concurrency.clone(),
+                    late_bursts: Arc::new(LateBurstDetector::default()),
+                    queue: queue.downgrade(),
+                    wait_until: real_clock(),
+                    barriers: BarrierCoalescer::new(),
+                    logged_reconnect: Default::default(),
+                    sponsor_trigger: live.sponsor_trigger.clone(),
+                };
+                let received_at = live.base;
+                let reconnected_at =
+                    since_reconnect.map(|seconds| received_at - Duration::seconds(seconds));
+                for n in 0..8 {
+                    let message = VerifiedMessage {
+                        message_id: format!("m{n}"),
+                        room_owner: OWNER.into(),
+                        author_id: "PROVAAAA".into(),
+                        nickname: "newcomer".into(),
+                        content: plain(n),
+                        author_claimed_at: received_at,
+                        first_observed_at: received_at,
+                        edited: false,
+                        reply_to_message_id: None,
+                        reply_to_author_id: None,
+                        mentions: None,
+                        author_verifying_key: Some("KEYPROVAAAA".into()),
+                    };
+                    let (disposition, message) =
+                        live.state.record_message(message, 100, 4096).unwrap();
+                    dispatch
+                        .dispatch_recorded(disposition, message, received_at, reconnected_at)
+                        .await
+                        .unwrap();
+                }
+                // The one slot is free again once the last is processed.
+                let _ = concurrency.acquire().await.unwrap();
+                assert_eq!(live.bans() > 0, banned, "{since_reconnect:?}");
+            }
         }
 
         /// The second-opinion pass failing is a failure with no verdict too:
@@ -21436,6 +21615,7 @@ esac
                     &sender,
                     &roster_inputs,
                     None,
+                    false,
                 )
                 .await;
                 assert_eq!(end, ConnectionEnd::Failed, "end of stream");
@@ -21487,6 +21667,7 @@ esac
                     &sender,
                     &roster_inputs,
                     None,
+                    false,
                 )
                 .await;
                 assert_eq!(end, ConnectionEnd::Idle, "the writer stays open: idle");
@@ -21506,10 +21687,117 @@ esac
                     &sender,
                     &roster_inputs,
                     None,
+                    false,
                 )
                 .await;
                 assert_eq!(end, ConnectionEnd::Closed, "no roster task: stop");
                 drop(server);
+            }
+
+            /// What one connection's messages leave on the production queue,
+            /// with nothing reading it until the connection has ended.
+            async fn queued(ids: std::ops::Range<u32>, replays: bool) -> Vec<ReaderEvent> {
+                let input: String = ids
+                    .map(|id| {
+                        format!(
+                            r#"{{"type":"message","message_id":"m{id}","room":"OWNERKEY","author":"a","nickname":"n","content":"hello {id}","timestamp":"2026-01-01T00:00:00Z","edited":false,"reply_to":null,"reactions":{{}}}}"#
+                        ) + "\n"
+                    })
+                    .collect();
+                let mut stream = tokio::io::BufReader::new(input.as_bytes());
+                let (sender, mut queue) = moderation_queue(1);
+                let (roster_inputs, _roster) = mpsc::unbounded_channel();
+                let end = pump_connection(
+                    &mut stream,
+                    1 << 20,
+                    std::time::Duration::from_secs(5),
+                    "OWNERKEY",
+                    &sender,
+                    &roster_inputs,
+                    None,
+                    replays,
+                )
+                .await;
+                assert_eq!(end, ConnectionEnd::Failed, "end of stream");
+                let mut events = Vec::new();
+                while let Ok(Queued::Event(event)) = queue.try_recv() {
+                    events.push(*event);
+                }
+                events
+            }
+
+            /// `queued`, then the main loop's recording step for each.
+            async fn replayed(
+                state: &ModerationState,
+                check: &mut ReplayCheck,
+                ids: std::ops::Range<u32>,
+                replays: bool,
+            ) {
+                for event in queued(ids, replays).await {
+                    let RoomEvent::Message(message) = event.event else {
+                        panic!("only messages were sent");
+                    };
+                    record_received(state, check, event.replay_position, message, 4096).unwrap();
+                }
+            }
+
+            fn missed_alarms() -> u64 {
+                crate::alarm::count(crate::alarm::AlarmKind::MessagesMaybeMissed)
+            }
+
+            /// A whole replay fits the queue, with the main loop reading
+            /// nothing meanwhile: no message of it is dropped.
+            #[tokio::test]
+            async fn a_full_replay_fits_the_queue() {
+                crate::alarm::scoped();
+                // `queued` uses a queue depth of 1: that one is still free.
+                let sent = RECONNECT_BACKFILL_MESSAGES + 1;
+                assert_eq!(queued(0..sent, true).await.len(), sent as usize);
+                assert_eq!(
+                    crate::alarm::count(crate::alarm::AlarmKind::DroppedEvent),
+                    0
+                );
+            }
+
+            /// A gap longer than the replay is alarmed, once; a replay that
+            /// reaches back to a known message is not, and neither is a first
+            /// connection, which replays nothing.
+            #[tokio::test]
+            async fn a_gap_longer_than_the_replay_is_alarmed() {
+                crate::alarm::scoped();
+                let dir = tempfile::tempdir().unwrap();
+                let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+                let mut check = ReplayCheck::default();
+                replayed(&state, &mut check, 0..30, false).await;
+                assert_eq!(missed_alarms(), 0, "live messages on a first connection");
+                // Only the last of the ten oldest is known: it overlaps.
+                replayed(&state, &mut check, 29..60, true).await;
+                replayed(&state, &mut check, 50..90, true).await;
+                assert_eq!(missed_alarms(), 0, "the replay reaches what was seen");
+                // Messages 90 to 99 were never delivered.
+                replayed(&state, &mut check, 100..140, true).await;
+                assert_eq!(missed_alarms(), 1, "nothing replayed was known");
+                // The same replay again, and a room that holds too few to tell.
+                replayed(&state, &mut check, 100..140, true).await;
+                replayed(&state, &mut check, 200..200 + REPLAY_CHECKED - 1, true).await;
+                assert_eq!(missed_alarms(), 1);
+            }
+
+            /// One known message anywhere among the oldest checked is enough.
+            #[test]
+            fn one_known_message_among_the_oldest_is_an_overlap() {
+                crate::alarm::scoped();
+                let mut check = ReplayCheck::default();
+                for known_at in 0..REPLAY_CHECKED {
+                    for position in 0..REPLAY_CHECKED {
+                        check.observe(Some(position), position == known_at);
+                    }
+                }
+                assert_eq!(missed_alarms(), 0);
+                for _ in 0..REPLAY_CHECKED {
+                    check.observe(None, false);
+                }
+                assert_eq!(missed_alarms(), 0, "live messages are not a replay");
             }
 
             /// The roster task ending is alarmed and becomes the error the
@@ -21686,6 +21974,12 @@ esac
             // The reader feeds the roster task directly, and the main loop
             // stops the service if the roster task ends.
             assert!(run.contains("reader_loop(reader_config,sender,reader_roster_inputs)"));
+            // The queue has room for a replay, and a replay is checked for a gap.
+            assert!(run.contains("moderation_queue(config.limits.queue_depth)"));
+            assert!(
+                run.contains("record_received(&state,&mutreplay_check,replay_position,message,")
+            );
+            assert!(reader.contains("reconnected_at,replay>0,)"));
             assert!(run.contains("ended=&mutroster_task=>{returnErr(roster_task_ended(ended));}"));
             // The roster task is the shared roster's one writer.
             let production_writes = code.matches(".roster.write()").count()
@@ -24478,6 +24772,7 @@ esac
                     audits,
                     Arc::new(model),
                     counts_may_be_inflated,
+                    false,
                     message,
                     crate::sponsor::SweepTrigger::default(),
                 )
@@ -24723,6 +25018,7 @@ esac
                     event: RoomEvent::Message(message),
                     received_at,
                     reconnected_at: f.after_reconnect.then_some(reconnected_at),
+                    replay_position: None,
                 })))
                 .await
                 .ok()
@@ -24741,6 +25037,7 @@ esac
                             event,
                             received_at,
                             reconnected_at,
+                            ..
                         } = match queued {
                             Queued::Barrier(ack) => {
                                 counted_barriers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

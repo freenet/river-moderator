@@ -1023,7 +1023,9 @@ impl Default for NewcomerLimits {
         Self {
             daily_budget_microusd: 5_000_000,
             monthly_budget_microusd: 60_000_000,
-            requests_per_minute: 60,
+            // Above what the classification slots can send, so a replay after a
+            // reconnect is not refused; the hourly cap is the real limit.
+            requests_per_minute: 300,
             requests_per_hour: 600,
             requests_per_day: 5_000,
             requests_per_author_hour: 60,

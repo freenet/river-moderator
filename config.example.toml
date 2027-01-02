@@ -76,10 +76,14 @@ verifier_output_microusd_per_million_tokens = 20000000
 # One USD is 1,000,000 micro-USD. These local caps are checked before network I/O.
 daily_budget_microusd = 1000000
 monthly_budget_microusd = 15000000
-requests_per_minute = 120
+# Above what `concurrency` calls at a time can send, so the messages replayed after
+# a reconnect are not refused.
+requests_per_minute = 300
 requests_per_hour = 500
 requests_per_day = 5000
 requests_per_author_hour = 120
+# Live events waiting to be judged. Messages replayed after a reconnect have
+# their own room on top of this.
 queue_depth = 200
 concurrency = 4
 
@@ -92,7 +96,7 @@ concurrency = 4
 # [limits.newcomer]
 # daily_budget_microusd = 5000000
 # monthly_budget_microusd = 60000000
-# requests_per_minute = 60
+# requests_per_minute = 300
 # requests_per_hour = 600
 # requests_per_day = 5000
 # requests_per_author_hour = 60
