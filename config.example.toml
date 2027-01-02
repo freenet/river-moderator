@@ -80,6 +80,8 @@ requests_per_minute = 120
 requests_per_hour = 500
 requests_per_day = 5000
 requests_per_author_hour = 120
+# Live events waiting to be judged. Messages replayed after a reconnect have
+# their own room on top of this.
 queue_depth = 200
 concurrency = 4
 

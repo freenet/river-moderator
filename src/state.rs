@@ -978,6 +978,22 @@ impl LateBurstDetector {
     }
 }
 
+/// Whether this message is stored with this content and not deleted, so that
+/// `record_message` would call it a `Duplicate`.
+fn already_stored(
+    write: &redb::WriteTransaction,
+    message: &VerifiedMessage,
+    content_hash: &str,
+) -> Result<bool> {
+    let events = write.open_table(EVENTS)?;
+    let stored = events.get(event_key(&message.room_owner, &message.message_id).as_str())?;
+    let Some(stored) = stored else {
+        return Ok(false);
+    };
+    let stored: StoredEvent = serde_json::from_slice(stored.value())?;
+    Ok(stored.content_hash == content_hash && stored.deleted_at.is_none())
+}
+
 pub struct ModerationState {
     database: Arc<Database>,
 }
@@ -2719,7 +2735,8 @@ impl ModerationState {
     }
 
     /// A message was seen. If it has no row yet, or its content differs from
-    /// the judged content (an edit), it is marked pending until judged. Written
+    /// the judged content (an edit), it is marked pending until judged, unless
+    /// it is a repeat of a stored message whose row was pruned. Written
     /// BEFORE the message is stored, so a message too large to store, or one
     /// that scrolls out of the history window before it is judged, still blocks
     /// the author's sponsorship. Never changes `clean`.
@@ -2749,6 +2766,10 @@ impl ModerationState {
                 }
                 existing
             }
+            // A replay of a message already stored: it is skipped as a
+            // duplicate, so a new pending row would never be judged. Its own row
+            // was pruned with age.
+            None if !force && already_stored(&write, message, &hash)? => return Ok(()),
             None => JudgmentRecord {
                 room_owner: message.room_owner.clone(),
                 member_id: message.author_id.clone(),

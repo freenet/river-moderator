@@ -24,6 +24,9 @@ use serde::Serialize;
 pub enum AlarmKind {
     /// The event queue was full and an event was dropped unmoderated.
     DroppedEvent,
+    /// After a reconnect, the messages replayed did not reach back to any seen
+    /// before: some posted while the connection was down may never be judged.
+    MessagesMaybeMissed,
     /// The model spend budget refused a call.
     ModelBudgetExhausted,
     /// A model request-rate limit (hourly or per-author) refused a call.
