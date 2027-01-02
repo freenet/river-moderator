@@ -69,13 +69,16 @@ fn is_keycap(payload: &str) -> bool {
     matches!(base.as_bytes(), [b'0'..=b'9' | b'#' | b'*'])
 }
 
-/// Whether `payload` is exactly a subdivision flag such as England's: a black
-/// flag, a region spelled in tag characters, and the cancel tag.
+/// Regions whose flags are spelled in tag characters: England, Scotland and Wales,
+/// the only ones Unicode recommends, and Texas, which some clients also offer.
+const SUBDIVISION_FLAGS: [&str; 4] = ["gbeng", "gbsct", "gbwls", "ustx"];
+
+/// Whether `payload` is exactly one of `SUBDIVISION_FLAGS`: a black flag, the
+/// region in tag characters, and the cancel tag.
 ///
-/// Tag characters are invisible, so allowing them anywhere else would let a
-/// reaction carry hidden text. The region is two letters and one to four letters
-/// or digits (`gbeng`, `ustx`), the shape of a Unicode subdivision id, rather
-/// than a list of the three flags Unicode recommends: some clients offer others.
+/// Tag characters are invisible, and an unknown region shows as a plain black
+/// flag, so accepting them anywhere else, or any region of the right shape, would
+/// let a reaction carry hidden text.
 fn is_subdivision_flag(payload: &str) -> bool {
     let Some(tags) = payload
         .strip_prefix('\u{1F3F4}')
@@ -83,12 +86,12 @@ fn is_subdivision_flag(payload: &str) -> bool {
     else {
         return false;
     };
-    let is_letter = |c: &char| matches!(c, '\u{E0061}'..='\u{E007A}');
-    let is_digit = |c: &char| matches!(c, '\u{E0030}'..='\u{E0039}');
-    let tags: Vec<char> = tags.chars().collect();
-    (3..=6).contains(&tags.len())
-        && tags[..2].iter().all(is_letter)
-        && tags[2..].iter().all(|c| is_letter(c) || is_digit(c))
+    // A tag character is its ASCII counterpart plus 0xE0000.
+    SUBDIVISION_FLAGS.iter().any(|region| {
+        tags.chars()
+            .map(u32::from)
+            .eq(region.bytes().map(|b| 0xE0000 + u32::from(b)))
+    })
 }
 
 /// Why a reaction payload was refused. `None` means it is acceptable.
@@ -259,13 +262,16 @@ mod tests {
             ),
             ("no terminator", tagged("\u{1F3F4}", "gbeng")),
             ("no region", "\u{1F3F4}".to_string() + CANCEL_TAG),
-            ("region too short", tagged("\u{1F3F4}", "gb") + CANCEL_TAG),
+            ("cut-off region", tagged("\u{1F3F4}", "gben") + CANCEL_TAG),
             (
-                "region too long",
+                "text after a region",
                 tagged("\u{1F3F4}", "gbengxx") + CANCEL_TAG,
             ),
-            ("not a region", tagged("\u{1F3F4}", "1beng") + CANCEL_TAG),
-            ("tag punctuation", tagged("\u{1F3F4}", "gb!ng") + CANCEL_TAG),
+            ("made-up region", tagged("\u{1F3F4}", "secret") + CANCEL_TAG),
+            (
+                "region in capitals",
+                tagged("\u{1F3F4}", "GBENG") + CANCEL_TAG,
+            ),
             (
                 "text after the terminator",
                 tagged("\u{1F3F4}", "gbeng\u{7F}gbeng") + CANCEL_TAG,
