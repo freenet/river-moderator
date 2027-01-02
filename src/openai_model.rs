@@ -226,8 +226,8 @@ impl OpenAiModelClient {
         .await
     }
 
-    /// [`classify`](Self::classify) with an explicit output-token budget, for the
-    /// one retry of an answer that ran out of room.
+    /// [`classify`](Self::classify) with an explicit output-token budget, for
+    /// asking again after an answer that ran out of room.
     pub async fn classify_with_limit(
         &self,
         payload: &[u8],
@@ -502,7 +502,12 @@ mod tests {
                 .unwrap();
             // Closes the connection, and the listener with it.
         });
+        let mut server = Some(server);
         for case in ["broken off", "refused"] {
+            if case == "refused" {
+                // Wait until the listener is closed.
+                server.take().unwrap().await.unwrap();
+            }
             let error = client
                 .classify(b"{}", ModelPass::SecondOpinion, "MEMBER01")
                 .await
@@ -515,7 +520,6 @@ mod tests {
             assert!(ProviderFailure::Transport.is_transient());
             assert!(!is_result_flaw(&error), "{case}");
         }
-        server.await.unwrap();
     }
 
     #[test]

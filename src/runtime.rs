@@ -3011,7 +3011,7 @@ async fn process_message(
         // call an hour (see `alarm::full_member_ban_reduced`).
         crate::alarm::full_member_ban_reduced(&decision_id);
     }
-    if keep_first_pass && decided.action == Action::Ban {
+    if keep_first_pass && decided.action == Action::Ban && config.service.mode == Mode::Enforce {
         // A newcomer's: a full member's was reduced above.
         crate::alarm::unconfirmed_ban(&message.author_id, &decision_id);
     }
@@ -23713,6 +23713,8 @@ esac
             Garbage,
             /// A transport-level failure.
             Http500,
+            /// The provider refuses the request with this 4xx status.
+            Refused(u16),
             /// No answer inside the client's timeout.
             Hang,
         }
@@ -23788,14 +23790,18 @@ esac
                             )),
                             Reply::Incomplete => Some(envelope("incomplete", None)),
                             Reply::Garbage => Some(envelope("completed", Some("not json".into()))),
-                            Reply::Http500 | Reply::Hang => None,
+                            Reply::Http500 | Reply::Refused(_) | Reply::Hang => None,
+                        };
+                        let status = match script.get(nth) {
+                            Some(Reply::Refused(status)) => *status,
+                            _ => 500,
                         };
                         let reply = match body {
                             Some(body) => format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             ),
-                            None => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                            None => format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                         };
                         let _ = socket.write_all(reply.as_bytes()).await;
                     });
@@ -24941,7 +24947,6 @@ esac
                 ),
                 ("RETRY006", vec![WARN, Http500, ALLOW], "allow", 3),
             ];
-            let before = alarm_count(crate::alarm::AlarmKind::UnconfirmedBan);
             for (author, script, action, calls) in cases {
                 let run = Scripted::run(script, author, false, SPAM, None).await;
                 let record = run.record();
@@ -24951,12 +24956,60 @@ esac
                 assert_eq!(run.ban_calls(), usize::from(action == "ban"), "{author}");
                 let note = record["second_opinion_note"].as_str().unwrap();
                 assert!(note.contains("used the retry"), "{author}: {note}");
+                // Each run counts its alarms from zero.
+                assert_eq!(
+                    alarm_count(crate::alarm::AlarmKind::UnconfirmedBan),
+                    0,
+                    "{author}: a confirmed decision is not reported as unconfirmed"
+                );
             }
-            assert_eq!(
-                alarm_count(crate::alarm::AlarmKind::UnconfirmedBan),
-                before,
-                "a confirmed decision is not reported as unconfirmed"
-            );
+        }
+
+        /// Asking again cannot help when the provider refuses the request, and a
+        /// 429 can mean that the credit is spent.
+        #[tokio::test]
+        async fn a_refused_second_opinion_is_not_asked_for_again() {
+            for (author, status) in [("RETRY031", 429), ("RETRY032", 400)] {
+                let script = vec![BAN, Reply::Refused(status), ALLOW];
+                let run = Scripted::run(script, author, false, SPAM, None).await;
+                assert_eq!(run.model_calls(), 2, "{status}");
+                let record = run.record();
+                assert_eq!(record["decided_action"], "ban", "{record}");
+                let note = record["second_opinion_note"].as_str().unwrap();
+                assert!(note.contains(&status.to_string()), "{note}");
+            }
+        }
+
+        /// A timeout is the last attempt after any other failure, not only after
+        /// another timeout.
+        #[tokio::test]
+        async fn a_timeout_after_another_failure_is_the_last_attempt() {
+            for (author, failure) in [
+                ("RETRY041", Reply::Http500),
+                ("RETRY042", Reply::Incomplete),
+            ] {
+                let script = vec![BAN, failure, Reply::Hang, ALLOW];
+                let run = Scripted::run(script, author, false, SPAM, None).await;
+                assert_eq!(run.model_calls(), 3, "{author}");
+                assert_eq!(run.record()["decided_action"], "ban", "{author}");
+            }
+        }
+
+        /// The notice covers a ban that the fixed term rule made of an
+        /// unconfirmed warning, and says nothing where nobody can be banned.
+        #[tokio::test]
+        async fn the_unconfirmed_ban_notice_follows_the_final_decision_and_the_mode() {
+            let count = || alarm_count(crate::alarm::AlarmKind::UnconfirmedBan);
+            let script = vec![Reply::Verdict("warn", "nsfw")];
+            let run = Scripted::run(script, "RETRY051", false, "Child porn", None).await;
+            assert_eq!(run.record()["decided_action"], "ban");
+            assert_eq!(count(), 1, "raised to a ban by the term rule");
+            let run = Scripted::run_cfg(vec![BAN], "RETRY052", false, SPAM, |config| {
+                config.service.mode = Mode::Shadow;
+            })
+            .await;
+            assert_eq!(run.record()["decided_action"], "ban");
+            assert_eq!(count(), 0, "shadow mode bans nobody");
         }
 
         /// The retries end: at most two after an outage, and a second timeout is
@@ -24987,18 +25040,15 @@ esac
             )
             .unwrap();
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let before = alarm_count(crate::alarm::AlarmKind::UnconfirmedBan);
             let confirmed = Scripted::run(vec![BAN, BAN], "RETRY021", false, SPAM, None).await;
             assert_eq!(confirmed.record()["decided_action"], "ban");
-            assert_eq!(alarm_count(crate::alarm::AlarmKind::UnconfirmedBan), before);
+            // Each run counts its alarms from zero.
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::UnconfirmedBan), 0);
             let run =
                 Scripted::run_hooked(vec![BAN], "RETRY022", false, SPAM, |_| {}, Some(hook)).await;
             let record = run.record();
             assert_eq!(record["decided_action"], "ban", "{record}");
-            assert_eq!(
-                alarm_count(crate::alarm::AlarmKind::UnconfirmedBan),
-                before + 1
-            );
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::UnconfirmedBan), 1);
             let id = record["decision_id"].as_str().unwrap();
             let mut text = String::new();
             for _ in 0..100 {

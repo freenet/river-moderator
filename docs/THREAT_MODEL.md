@@ -43,7 +43,7 @@ The design assumes an attacker knows the complete source code, prompts, model na
   it needs the same treatment or a fast-clocked leaver is warned and removed.
 - The first local observation time is the rate-limit clock and must be persisted so reconnects and restarts cannot reset it.
 - Model output is untrusted data. It never selects a target, supplies warning text, names a River operation, or becomes a command.
-- Provider errors, timeouts, malformed output, and refusals are normal failure modes, not permission to retry or enforce.
+- Provider errors, timeouts, malformed output, and refusals are normal failure modes, not permission to retry or enforce. The one exception is bounded: the second opinion on a warning or ban is asked for again a few times (see "Every public action is re-decided" below).
 - Configuration is trusted only when owned by root and not writable by the service accounts.
 
 ## Policy taxonomy
@@ -278,8 +278,9 @@ a category loses that reason or reacquires a flat verdict.
 Every public action is re-decided by a second, stronger model, and that second
 decision is the one carried out. For a warning or a ban it is asked for again when
 it fails: up to twice, a few seconds apart, after a server error, a timeout or a
-broken connection, and once with more output room after an unusable answer. A 4xx
-or a refusal by the bot's own budget is not retried. If it still fails, the first
+broken connection, and once with more output room after an unusable answer. A
+timeout that follows another failure is the last attempt, and a 4xx or a refusal
+by the bot's own budget is not retried. If it still fails, the first
 decision stands, recorded as unconfirmed, except that an unconfirmed ban of a full
 member becomes a warning and an unconfirmed second look at a reported message does
 nothing. The operator is told of both kinds of unconfirmed ban: a newcomer's, which
@@ -970,7 +971,7 @@ The gate reserves the worst-case configured cost before a request, using an inte
 - maximum concurrent requests and bounded queue depth; and
 - circuit-breaker state.
 
-Provider-reported usage reconciles a reservation downward or upward, but a missing usage record retains the full reservation. A timeout after request submission is never automatically retried because the first request may already have been billed. Persistent reservations survive crashes and restarts.
+Provider-reported usage reconciles a reservation downward or upward, but a missing usage record retains the full reservation. A timeout after request submission is not automatically retried, because the first request may already have been billed, with one exception: the second opinion on a warning or ban is asked for once more, because a wrong ban cannot be undone. The ledger does not count what the provider may bill for the attempt that timed out; the request limits, which count every attempt, bound that. Persistent reservations survive crashes and restarts.
 
 Additional controls:
 
@@ -1018,7 +1019,7 @@ require gate 6, independent model agreement, a fresh guarded River preflight,
 and persistent ban-rate limits. A separately isolated executor remains a
 recommended hardening step rather than a description of the current process.
 
-1. Persistent budget tests cover process restart, concurrent reservation, day/month boundaries, missing usage, provider timeout without retry, price overflow, and state corruption.
+1. Persistent budget tests cover process restart, concurrent reservation, day/month boundaries, missing usage, provider timeout (no retry, except the bounded ones of a second opinion), price overflow, and state corruption.
 2. Deduplication tests cover reconnects, edits, duplicate content, and pending-ban suppression.
 3. Adversarial prompt tests prove that message text cannot select a target, action, warning text, executable, endpoint, model, or budget.
 4. Context tests prove burst signals use first-observed time, not author-claimed timestamps.
