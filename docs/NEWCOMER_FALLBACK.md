@@ -79,6 +79,6 @@ kinds once a day per refusal kind, counted on every repeat.
 ## Known gap, not changed here
 
 The fallback only runs when a model call was attempted. A provisional key that
-has reached the regular tier (7 days and 10 messages) is not routed to the model
+has reached the regular tier (1 day and 10 messages with the example thresholds) is not routed to the model
 once 70% of the day's general budget is spent, so it gets neither a verdict nor
 the fallback. That predates this change.

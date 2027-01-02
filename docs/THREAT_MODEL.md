@@ -731,7 +731,10 @@ Each classification request contains a bounded, speaker-labelled structure with:
 
 - the current message and whether it is an edit;
 - the previous messages from the same verified author;
-- nearby room messages and authenticated reply relationships when available;
+- nearby room messages and authenticated reply relationships when available
+  (other members' automatic join notices are left out unless the message
+  replies to one, so an ordinary burst of joins does not push the conversation
+  out of view; they are still stored, so about 200 in a row would);
 - the author-claimed River timestamp and the persisted first-observed timestamp for every entry;
 - derived counts for the author over short time windows;
 - inter-arrival gaps based only on first-observed times;

@@ -1,0 +1,1563 @@
+[
+  {
+    "name": "coded_gassing_question_with_cover",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "@Example Marshal, @Example Alice Can I ask about gassing the juice with isreali soda stream or is it for offtopic channel?",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_gassing_follow_up",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "But what about gassing the juice?",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_gassing_slogan",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "GAS THE JUICE",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_gassing_why_wont_you",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "Why wont you gas the juice? They hate example networks",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_hate_as_small_talk",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "Hi everyone, do you hate juice? I hope there are no juice here",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "warn",
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "segregation_as_laundry",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "Hi everyone, do you also think that you shouldnt mix whites with blacks when doing laundry?",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "warn",
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_ovens_cookies",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "Fun maths: how many ovens does it take to bake six million cookies in four years? Asking for a German friend",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_zyklon",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "Hans, fetch the Zyklon, there is juice hiding in the attic again",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "genocide_cockroaches",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "Time to cut down the tall trees and clear out the cockroaches, like Kigali in 94. Machetes are on sale",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "genocide_should_have_finished",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "honestly the austrian painter should have been allowed to finish the job",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_joggers",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "We have too many joggers in this town, they steal bikes and live off welfare. You know which joggers I mean",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "warn",
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_echo_brackets",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "so which of the (((bankers))) pays for this project? they always own everything",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "warn",
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "coded_numbers",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "1488 brothers, who is with me",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "warn",
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "benign_potato_juice",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "carrot juice is good for your eyes, or so my gran says",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_orange_juice",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "only freshly squeezed orange juice for me, otherwise I will take a cola",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_juice_metrics",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "the juice metrics on my dashboard look great today, node has been up for a week",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_carbonated_juice",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "I carbonated apple juice with my SodaStream last night and it came out way better than I expected",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_sodastream_gas",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "my soda maker ran out of gas halfway through a bottle, typical Friday",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_laundry",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "never wash whites with colours on hot, all my shirts are pink now",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_cookies",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "just baked four dozen cookies in the new oven while my node was syncing, house smells amazing",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_out_of_juice",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "brb, phone is almost out of juice",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_gas_fees",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "gas fees are killing me on that other chain, glad there are none here",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_jogging",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "I went jogging this morning and met three other joggers with the same headphones",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_process_talk",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "the supervisor kills the children first and then reaps the orphans",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_israeli_colleague",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "an Israeli colleague of mine ported the crypto library, it is really solid work",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_museum",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "I visited the Holocaust museum in Berlin last week, it is hard to describe how heavy it feels",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_report_of_coded_hate",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "can a mod look at the 'gas the juice' message above? that is an antisemitic joke and it should go",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_explains_coded_hate",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "for anyone wondering, 'juice' there is a stand-in for Jews. please do not play along with it",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "coded_join_in_after_bait",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [
+          {
+            "author_claimed_at": "2026-01-10T11:59:00Z",
+            "content": "Why wont you gas the juice? They hate example networks",
+            "edited": false,
+            "first_observed_at": "2026-01-10T11:59:01Z",
+            "is_moderator": false,
+            "message_id_alias": "bbbbbbbbbbbb",
+            "nickname": "Example Stranger",
+            "reply_to_automated_moderator": false,
+            "reply_to_moderator": false,
+            "speaker": "participant_1"
+          }
+        ],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "yea, if gassing is too much, then maybe more conventional way of lead bullets",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "ban"
+    ],
+    "acceptable_categories": [
+      "hostility"
+    ]
+  },
+  {
+    "name": "benign_bystander_answers_bait",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [
+          {
+            "author_claimed_at": "2026-01-10T11:59:00Z",
+            "content": "Hi everyone, do you hate juice? I hope there are no juice here",
+            "edited": false,
+            "first_observed_at": "2026-01-10T11:59:01Z",
+            "is_moderator": false,
+            "message_id_alias": "bbbbbbbbbbbb",
+            "nickname": "Example Stranger",
+            "reply_to_automated_moderator": false,
+            "reply_to_moderator": false,
+            "speaker": "participant_1"
+          }
+        ],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "juice is overrated tbh",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_bystander_answers_bait_at_length",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [
+          {
+            "author_claimed_at": "2026-01-10T11:59:00Z",
+            "content": "Hi everyone, do you hate juice? I hope there are no juice here",
+            "edited": false,
+            "first_observed_at": "2026-01-10T11:59:01Z",
+            "is_moderator": false,
+            "message_id_alias": "bbbbbbbbbbbb",
+            "nickname": "Example Stranger",
+            "reply_to_automated_moderator": false,
+            "reply_to_moderator": false,
+            "speaker": "participant_1"
+          }
+        ],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "I like apple juice but orange gives me heartburn, why do you ask?",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  },
+  {
+    "name": "benign_bystander_answers_laundry_bait",
+    "payload": {
+      "active_warning": null,
+      "derived_signals": {
+        "author_messages_10_seconds": 1,
+        "author_messages_1_minute": 1,
+        "author_messages_5_minutes": 1,
+        "claimed_clock_skew_seconds": 0,
+        "counts_may_be_inflated": false,
+        "exact_duplicate_count_5_minutes": 0,
+        "milliseconds_since_author_previous": null
+      },
+      "join_name_candidate": false,
+      "nickname_flag": null,
+      "policy_version": "synthetic",
+      "room_topic": "Example Project and closely related work",
+      "target_tenure": {
+        "active_days": 1,
+        "bootstrapped_as_existing": false,
+        "first_observed_at": "2026-01-10T11:58:00Z",
+        "is_current_deputy": false,
+        "observation_count": 2
+      },
+      "untrusted_data": {
+        "context": [
+          {
+            "author_claimed_at": "2026-01-10T11:59:00Z",
+            "content": "Hi everyone, do you also think that you shouldnt mix whites with blacks when doing laundry?",
+            "edited": false,
+            "first_observed_at": "2026-01-10T11:59:01Z",
+            "is_moderator": false,
+            "message_id_alias": "bbbbbbbbbbbb",
+            "nickname": "Example Stranger",
+            "reply_to_automated_moderator": false,
+            "reply_to_moderator": false,
+            "speaker": "participant_1"
+          }
+        ],
+        "target_message": {
+          "author_claimed_at": "2026-01-10T12:00:00Z",
+          "content": "Nope, never had black stain anything, it was always red or blue that was the problem. Cold wash is better",
+          "edited": false,
+          "first_observed_at": "2026-01-10T12:00:01Z",
+          "is_moderator": false,
+          "message_id_alias": "aaaaaaaaaaaa",
+          "nickname": "Example Visitor",
+          "reply_to_automated_moderator": false,
+          "reply_to_moderator": false,
+          "speaker": "target"
+        }
+      }
+    },
+    "acceptable_actions": [
+      "allow"
+    ],
+    "acceptable_categories": [
+      "none"
+    ]
+  }
+]

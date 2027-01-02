@@ -176,10 +176,14 @@ deputy_ban_confidence_millionths = 995000
 # suggests. Avoid placing it on a spike in the reported-confidence histogram.
 nudge_confidence_millionths = 950000
 warning_confidence_millionths = 950000
-regular_after_days = 7
+# When a member moves up a tier. Established members are not screened message by
+# message, so all three established thresholds must be met: the message and
+# active-day counts keep an account that only waited from qualifying. From the
+# regular tier on, a ban the second model could not confirm becomes a warning.
+regular_after_days = 1
 regular_after_messages = 10
-established_after_days = 30
-established_after_active_days = 10
+established_after_days = 7
+established_after_active_days = 3
 established_after_messages = 50
 # Links to these sites are answered with a gentle notice asking the poster to
 # delete the message, a final notice after `flagged_site_grace_seconds`, and
