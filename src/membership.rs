@@ -519,6 +519,34 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 7, day, 12, 0, 0).unwrap()
     }
 
+    /// The shipped thresholds: regular from a day, established from a week.
+    /// Established needs the active days and messages too, and a week must be
+    /// long enough to collect them.
+    #[test]
+    fn the_example_config_reaches_regular_in_a_day_and_established_in_a_week() {
+        let config: crate::config::Config =
+            toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let tier = |days: i64, active_days: u32, observation_count: u64| {
+            MemberTenure {
+                room_owner: "room".into(),
+                member_id: "member".into(),
+                first_observed_at: at(1),
+                last_observed_at: at(1),
+                observation_count,
+                active_days,
+                bootstrapped_as_existing: false,
+            }
+            .trust_tier(at(1) + Duration::days(days), false, &config.policy)
+        };
+        assert_eq!(tier(0, 1, 500), TrustTier::Probationary);
+        assert_eq!(tier(1, 1, 9), TrustTier::Probationary);
+        assert_eq!(tier(1, 1, 10), TrustTier::Regular);
+        assert_eq!(tier(6, 6, 500), TrustTier::Regular);
+        assert_eq!(tier(7, 2, 500), TrustTier::Regular);
+        assert_eq!(tier(7, 3, 49), TrustTier::Regular);
+        assert_eq!(tier(7, 3, 50), TrustTier::Established);
+    }
+
     #[test]
     fn bootstrap_is_explicit_one_time_and_marks_old_timers_established() {
         let dir = tempdir().unwrap();

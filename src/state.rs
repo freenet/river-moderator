@@ -1297,6 +1297,11 @@ impl ModerationState {
         }))
     }
 
+    /// The messages the model sees around `current_message_id`: the room's
+    /// newest and the author's own newest. Other members' join notices are not
+    /// conversation, and a burst of them would push out what was said, so they
+    /// do not count toward the room's share, except one the current message
+    /// replies to (a spam report finds its target here).
     pub fn context(
         &self,
         room_owner: &str,
@@ -1320,7 +1325,11 @@ impl ModerationState {
         let mut selected: Vec<VerifiedMessage> = history
             .iter()
             .rev()
-            .filter(|message| message.message_id != current_message_id)
+            .filter(|message| {
+                message.message_id != current_message_id
+                    && (!crate::runtime::is_routine_join_notice(message)
+                        || current.reply_to_message_id.as_ref() == Some(&message.message_id))
+            })
             .take(room_messages)
             .cloned()
             .collect();
@@ -5563,6 +5572,58 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), context.len());
+    }
+
+    /// A burst of joins must not push the recent conversation out of the
+    /// window the model judges a message in.
+    #[test]
+    fn join_notices_do_not_evict_conversation_from_the_context() {
+        let dir = tempdir().unwrap();
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        for (id, second) in [("talk1", 1), ("talk2", 2), ("talk3", 3)] {
+            let mut talk = message(id, "earlier conversation", at(second));
+            talk.author_id = "someone".into();
+            state.record_message(talk, 100, 4096).unwrap();
+        }
+        for second in 4..=10 {
+            let mut join = message(&format!("join{second}"), "joined the room", at(second));
+            join.author_id = format!("joiner{second}");
+            state.record_message(join, 100, 4096).unwrap();
+        }
+        // Only the exact notice is skipped: a longer message is conversation.
+        let mut lookalike = message("talk4", "joined the room!", at(11));
+        lookalike.author_id = "someone".into();
+        state.record_message(lookalike, 100, 4096).unwrap();
+        state
+            .record_message(message("now", "hi", at(20)), 100, 4096)
+            .unwrap();
+        let context = state.context("room", "now", 4, 2).unwrap();
+        let ids: Vec<_> = context.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["talk1", "talk2", "talk3", "talk4"]);
+    }
+
+    /// Two join notices still reach the context: the author's own, because the
+    /// flood counts read it, and the one being replied to, because a spam
+    /// report finds its target there.
+    #[test]
+    fn the_authors_own_and_the_replied_to_join_notices_stay_in_the_context() {
+        let dir = tempdir().unwrap();
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        for (id, author, second) in [
+            ("reported", "badname", 1),
+            ("own", "member", 2),
+            ("other", "bystander", 3),
+        ] {
+            let mut join = message(id, "joined the room", at(second));
+            join.author_id = author.into();
+            state.record_message(join, 100, 4096).unwrap();
+        }
+        let mut report = message("now", "spam", at(20));
+        report.reply_to_message_id = Some("reported".into());
+        state.record_message(report, 100, 4096).unwrap();
+        let context = state.context("room", "now", 10, 10).unwrap();
+        let ids: Vec<_> = context.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, ["reported", "own"]);
     }
 
     /// A deadline written before keys were tracked has no key field and is
