@@ -403,8 +403,8 @@ pub struct PendingTimestampEnforcement {
     pub target_message_id: String,
     pub target_content_hash: String,
     /// The moderator's own warning, so it can be retracted once the offending
-    /// message is gone. `None` when riverctl predates 0.2.8 and did not return
-    /// the ID; the warning then simply stays.
+    /// message is gone. `None` until a notice is known to have reached the
+    /// room; nobody is removed while it is (`runtime::removal_permitted`).
     pub warning_message_id: Option<String>,
     pub claimed_skew_seconds: i64,
     /// The offending reaction payload, for `BadReaction` only. Needed at the
@@ -436,6 +436,10 @@ pub struct PendingTimestampEnforcement {
     /// as "not sent", which only ever withholds a removal.
     #[serde(default)]
     pub final_notice_sent: bool,
+    /// How many times a first notice that did not reach the room has been sent
+    /// again (`runtime::resend_first_notice`). Bounds the tries.
+    #[serde(default)]
+    pub notice_resends: u32,
 }
 
 /// A member warned that their nickname is another member's, and the deadline
@@ -4353,6 +4357,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&pending).unwrap();
 
@@ -4399,6 +4404,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&pending).unwrap();
 
@@ -4463,6 +4469,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&pending).unwrap();
 
@@ -4514,6 +4521,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&stale).unwrap();
 
@@ -4538,6 +4546,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&fresh).unwrap();
 
@@ -4588,6 +4597,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&stale).unwrap();
         assert!(state
@@ -4892,6 +4902,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
         assert!(state
             .schedule_timestamp_enforcement(&pending("first"))
@@ -4935,6 +4946,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(3600)),
             final_notice_sent: false,
+            notice_resends: 0,
         }
     }
 
@@ -5284,6 +5296,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
 
         assert!(state.schedule_timestamp_enforcement(&pending).unwrap());
