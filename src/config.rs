@@ -904,7 +904,7 @@ impl ModelConfig {
         self.maximum_request_cost_with_output_microusd(request_bytes, self.max_output_tokens, role)
     }
 
-    /// The output budget for the one retry of a second opinion that ran out of
+    /// The output budget for asking again after a second opinion that ran out of
     /// room: double the configured budget, never more than 4096 (and never less
     /// than the configured budget itself).
     pub fn retry_output_tokens(&self) -> u64 {

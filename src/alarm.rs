@@ -47,8 +47,9 @@ pub enum AlarmKind {
     /// The zero-cost fallback banned a provisional author.
     NewcomerFallbackBan,
     /// A model call failed for a reason other than the budget (timeout, 5xx,
-    /// 429). Raised on the first failure, before any fallback ban, so an
-    /// outage is heard about by itself.
+    /// 429). Raised on the first failure (for the second opinion on a warning
+    /// or ban, once its retries have failed too), before any fallback ban, so
+    /// an outage is heard about by itself.
     ModelCallFailing,
     /// A model call worked again after `ModelCallFailing`.
     ModelCallRecovered,
@@ -61,9 +62,14 @@ pub enum AlarmKind {
     /// nobody (nothing is removed without its record).
     DecisionAuditWriteFailed,
     /// A severe first-pass decision (a warning or ban) stood because its
-    /// second opinion could not be obtained, even after one retry with a
-    /// larger output budget. The decision is recorded as unconfirmed.
+    /// second opinion could not be obtained, even after the retries. The
+    /// decision is recorded as unconfirmed.
     SecondOpinionUnconfirmed,
+    /// A newcomer's ban was decided on the first model's word alone, because the
+    /// second opinion could not be obtained. A human should check it: River has
+    /// no unban. Every one is written; the hook keeps its per-kind interval,
+    /// because anyone can make new identities.
+    UnconfirmedBan,
     /// An unconfirmed ban of a full member was reduced to a warning. Unlike
     /// every other kind, the hook runs for EVERY event ([`Alarms::raise_each`]);
     /// the hook only spools, and its consumer does the limiting and batching.
@@ -381,8 +387,8 @@ impl Alarms {
                 inner.last_written.insert(kind, now);
             }
             // `SecondOpinionUnconfirmed` is recorded and counted but never runs the
-            // hook: the human notification for the case that matters is the
-            // batched `FullMemberBanReduced`.
+            // hook: the human notifications for the cases that matter are
+            // `UnconfirmedBan` and the batched `FullMemberBanReduced`.
             let hook_due = inner.hook.is_some()
                 && kind != AlarmKind::SecondOpinionUnconfirmed
                 && (always_hook
@@ -690,6 +696,19 @@ pub fn full_member_ban_reduced(decision_id: &str) {
     })
 }
 
+/// The notice that a newcomer's ban has no second opinion behind it.
+pub fn unconfirmed_ban(member_id: &str, decision_id: &str) {
+    with_alarms(|alarms| {
+        alarms.record(
+            AlarmKind::UnconfirmedBan,
+            &format!(
+                "{}: a ban of newcomer {member_id} was decided by one model, because the second opinion failed (the ban itself may still have been refused). Please check decision {decision_id}. The alarm record lists any others.",
+                crate::room_policy::bot_name()
+            ),
+        )
+    })
+}
+
 pub fn count(kind: AlarmKind) -> u64 {
     with_alarms(|alarms| alarms.count(kind))
 }
@@ -802,6 +821,29 @@ mod tests {
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// Every unconfirmed ban is in the record, as the notice promises, while
+    /// the hook runs once per interval.
+    #[cfg(unix)]
+    #[test]
+    fn every_unconfirmed_ban_is_written_and_the_hook_is_rate_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (out, sink) = (dir.path().join("out.txt"), dir.path().join("alarms.jsonl"));
+        let alarms = scoped();
+        alarms.configure(Duration::from_secs(3600), Some(sink.clone()));
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$2\" >> {}", out.display()),
+        )));
+        unconfirmed_ban("MEMBER01", "d1");
+        unconfirmed_ban("MEMBER02", "d2");
+        alarms.join_hooks();
+        let record = std::fs::read_to_string(&sink).unwrap();
+        assert_eq!(record.lines().count(), 2, "{record}");
+        assert!(record.contains("MEMBER02") && record.contains("d2"));
+        let hooked = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(hooked.lines().count(), 1, "{hooked}");
     }
 
     /// A condition every message repeats (a spent budget, one member's wrong

@@ -79,6 +79,56 @@ pub fn is_result_flaw(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ResultFlaw>().is_some()
 }
 
+/// No answer came back. Distinct from a [`ResultFlaw`]: nothing was judged, and
+/// a provider having a bad moment usually answers a few seconds later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderFailure {
+    /// The provider answered with an error status.
+    Http(reqwest::StatusCode),
+    /// Nothing complete arrived within the request timeout.
+    Timeout,
+    /// The connection failed or broke off.
+    Transport,
+}
+
+impl ProviderFailure {
+    /// The kind of failure `error` is, if it is one of these.
+    pub fn of(error: &anyhow::Error) -> Option<Self> {
+        error.downcast_ref::<Self>().copied()
+    }
+
+    /// Whether asking again shortly can help. Not for a 4xx: the same request
+    /// would be refused again, and a 429 can mean that the credit is spent.
+    pub fn is_transient(self) -> bool {
+        match self {
+            Self::Http(status) => status.is_server_error(),
+            Self::Timeout | Self::Transport => true,
+        }
+    }
+
+    /// Keep the cause, so the whole chain is still shown with `{:#}`.
+    fn from_reqwest(error: reqwest::Error) -> anyhow::Error {
+        let kind = if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport
+        };
+        anyhow::Error::new(error).context(kind)
+    }
+}
+
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(status) => write!(f, "OpenAI returned HTTP {status}"),
+            Self::Timeout => write!(f, "OpenAI request timed out"),
+            Self::Transport => write!(f, "OpenAI request failed"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderFailure {}
+
 #[derive(Clone)]
 pub struct OpenAiModelClient {
     client: Client,
@@ -176,8 +226,8 @@ impl OpenAiModelClient {
         .await
     }
 
-    /// [`classify`](Self::classify) with an explicit output-token budget, for the
-    /// one retry of an answer that ran out of room.
+    /// [`classify`](Self::classify) with an explicit output-token budget, for
+    /// asking again after an answer that ran out of room.
     pub async fn classify_with_limit(
         &self,
         payload: &[u8],
@@ -241,12 +291,10 @@ impl OpenAiModelClient {
             .json(&body)
             .send()
             .await
-            .context("OpenAI request failed; it was not retried")?;
-        anyhow::ensure!(
-            response.status().is_success(),
-            "OpenAI returned HTTP {}",
-            response.status()
-        );
+            .map_err(ProviderFailure::from_reqwest)?;
+        if !response.status().is_success() {
+            return Err(anyhow::Error::new(ProviderFailure::Http(response.status())));
+        }
         let bytes = bounded_body(response, self.max_response_bytes).await?;
         let response: ResponsesEnvelope = serde_json::from_slice(&bytes).map_err(|error| {
             anyhow::Error::new(ResultFlaw::Unparseable(format!(
@@ -295,7 +343,11 @@ async fn bounded_body(mut response: reqwest::Response, limit: usize) -> Result<V
     }
     let mut body =
         Vec::with_capacity(response.content_length().unwrap_or(4096).min(limit as u64) as usize);
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(ProviderFailure::from_reqwest)?
+    {
         anyhow::ensure!(
             body.len().saturating_add(chunk.len()) <= limit,
             "OpenAI response is oversized"
@@ -420,6 +472,54 @@ mod tests {
     #[test]
     fn endpoint_is_fixed_and_https() {
         assert_eq!(RESPONSES_URL, "https://api.openai.com/v1/responses");
+    }
+
+    #[test]
+    fn only_a_server_error_status_is_transient() {
+        for (status, transient) in [(500, true), (503, true), (429, false), (400, false)] {
+            let status = reqwest::StatusCode::from_u16(status).unwrap();
+            let error = anyhow::Error::new(ProviderFailure::Http(status));
+            let failure = ProviderFailure::of(&error).unwrap();
+            assert_eq!(failure.is_transient(), transient, "{status}");
+            assert!(format!("{error:#}").starts_with("OpenAI returned HTTP"));
+        }
+    }
+
+    /// A refused connection, and a body that breaks off part way.
+    #[tokio::test]
+    async fn a_broken_connection_is_a_transient_transport_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let client = OpenAiModelClient::for_test(&url);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 65_536];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{")
+                .await
+                .unwrap();
+            // Closes the connection, and the listener with it.
+        });
+        let mut server = Some(server);
+        for case in ["broken off", "refused"] {
+            if case == "refused" {
+                // Wait until the listener is closed.
+                server.take().unwrap().await.unwrap();
+            }
+            let error = client
+                .classify(b"{}", ModelPass::SecondOpinion, "MEMBER01")
+                .await
+                .expect_err(case);
+            assert_eq!(
+                ProviderFailure::of(&error),
+                Some(ProviderFailure::Transport),
+                "{case}: {error:#}"
+            );
+            assert!(ProviderFailure::Transport.is_transient());
+            assert!(!is_result_flaw(&error), "{case}");
+        }
     }
 
     #[test]

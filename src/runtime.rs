@@ -2728,72 +2728,96 @@ async fn process_message(
     // nothing that could correct a finding upward.
     let first = classifier.decision.clone();
     // What a severe first pass is worth when its second opinion cannot be
-    // obtained: see `is_severe_first_pass` and the retry below.
+    // obtained: see `is_severe_first_pass` and the retries below.
     let severe_first_pass = is_severe_first_pass(&first);
     let mut second_opinion_note: Option<String> = None;
     let mut keep_first_pass = false;
     let mut full_member_ban_reduced = false;
     let (verifier, verifier_latency_ms, verifier_cost_microusd) = if first.action.is_public() {
-        let verifier_request_id = request_id("verifier", &message, second_look_for);
-        let mut attempt = metered_classify(
-            &config,
-            &budgets,
-            &model,
-            ModelCallSpec {
-                payload: &payload,
-                author_id: &message.author_id,
-                request_id: &verifier_request_id,
-                pass: ModelPass::SecondOpinion,
-                role: ModelRole::Verifier,
-                lane: model_lane,
-                max_output_tokens: config.model.max_output_tokens,
-            },
-        )
-        .await;
-        // A second opinion that ran but gave no usable final answer (it ran out
-        // of output budget, or came back unparseable) must never turn a severe
-        // first pass into "allow". Ask once more with a larger output budget,
-        // reserved in the ledger like any call; if that also fails the first
-        // pass stands (below). A failure to GET an answer at all (transport,
-        // HTTP, budget) is not retried here and keeps its old handling.
-        let mut unusable_answer = None;
-        if let Err(error) = &attempt {
-            if crate::openai_model::is_result_flaw(error) {
-                unusable_answer = Some(format!("{error:#}"));
+        // Every attempt is reserved in the ledger like any call, under an id of
+        // its own: the ledger refuses an id it has seen.
+        let ask = |name: String, max_output_tokens: u64| {
+            let id = request_id(&name, &message, second_look_for);
+            let (config, budgets, model) = (&config, &budgets, &model);
+            let (payload, author_id) = (&payload, &message.author_id);
+            async move {
+                metered_classify(
+                    config,
+                    budgets,
+                    model,
+                    ModelCallSpec {
+                        payload,
+                        author_id,
+                        request_id: &id,
+                        pass: ModelPass::SecondOpinion,
+                        role: ModelRole::Verifier,
+                        lane: model_lane,
+                        max_output_tokens,
+                    },
+                )
+                .await
             }
-        }
-        // Only a severe first pass is retried; a nudge whose answer was
-        // unusable keeps the nudge without another call.
-        if let Some(first_failure) = unusable_answer.as_ref().filter(|_| severe_first_pass) {
-            let retry_tokens = config.model.retry_output_tokens();
+        };
+        let mut output_tokens = config.model.max_output_tokens;
+        let mut attempt = ask("verifier".into(), output_tokens).await;
+        // One failed check must not decide a severe first pass, so it is asked
+        // for again. An answer that cannot be used (it ran out of output budget,
+        // or came back unparseable) is asked for once more with a larger output
+        // budget; a provider that gave no answer is asked again after a pause.
+        // A nudge keeps the first pass without another call, and a refusal by
+        // our own budget is final. If every attempt fails the first pass stands
+        // (below).
+        let mut failures: Vec<String> = Vec::new();
+        let mut asked_for_more_room = false;
+        let mut pauses = second_opinion_retry_delays().into_iter().enumerate();
+        while let Err(error) = &attempt {
+            if !severe_first_pass {
+                break;
+            }
+            let (name, pause, change) = if crate::openai_model::is_result_flaw(error) {
+                if asked_for_more_room {
+                    break;
+                }
+                asked_for_more_room = true;
+                output_tokens = config.model.retry_output_tokens();
+                let change = format!("retried with {output_tokens} output tokens");
+                ("verifier-retry".to_owned(), None, change)
+            } else if let Some(failure) = crate::openai_model::ProviderFailure::of(error)
+                .filter(|failure| failure.is_transient())
+            {
+                // A timeout has held this classification slot for the whole
+                // request timeout, so one that follows another failure is the
+                // last attempt.
+                if failure == crate::openai_model::ProviderFailure::Timeout && !failures.is_empty()
+                {
+                    break;
+                }
+                let Some((n, pause)) = pauses.next() else {
+                    break;
+                };
+                let change = format!("retried after {} s", pause.as_secs());
+                (format!("verifier-again-{n}"), Some(pause), change)
+            } else {
+                break;
+            };
             tracing::warn!(
                 member_id = %message.author_id,
-                error = %first_failure,
-                retry_output_tokens = retry_tokens,
-                "second opinion on a severe first pass was unusable; retrying once with a larger output budget"
+                error = %format!("{error:#}"),
+                %change,
+                "no second opinion on a severe first pass yet; asking again"
             );
-            let retry_request_id = request_id("verifier-retry", &message, second_look_for);
-            attempt = metered_classify(
-                &config,
-                &budgets,
-                &model,
-                ModelCallSpec {
-                    payload: &payload,
-                    author_id: &message.author_id,
-                    request_id: &retry_request_id,
-                    pass: ModelPass::SecondOpinion,
-                    role: ModelRole::Verifier,
-                    lane: model_lane,
-                    max_output_tokens: retry_tokens,
-                },
-            )
-            .await;
+            failures.push(format!("{error:#}; {change}"));
+            if let Some(pause) = pause {
+                tokio::time::sleep(pause).await;
+            }
+            attempt = ask(name, output_tokens).await;
+        }
+        if !failures.is_empty() {
+            let earlier = failures.join("; then ");
             second_opinion_note = Some(match &attempt {
-                Ok(_) => format!(
-                    "Second opinion was unusable ({first_failure}); retried with {retry_tokens} output tokens and used the retry."
-                ),
+                Ok(_) => format!("Second opinion failed at first ({earlier}); used the retry."),
                 Err(error) => format!(
-                    "Second opinion was unusable ({first_failure}); the retry with {retry_tokens} output tokens also failed ({error:#}). The first pass stands, unconfirmed."
+                    "Second opinion could not be obtained ({earlier}; then {error:#}); the first pass stands, unconfirmed."
                 ),
             });
         }
@@ -2986,6 +3010,10 @@ async fn process_message(
         // The one case a human should hear about: batched, at most one hook
         // call an hour (see `alarm::full_member_ban_reduced`).
         crate::alarm::full_member_ban_reduced(&decision_id);
+    }
+    if keep_first_pass && decided.action == Action::Ban && config.service.mode == Mode::Enforce {
+        // A newcomer's: a full member's was reduced above.
+        crate::alarm::unconfirmed_ban(&message.author_id, &decision_id);
     }
     let record = DecisionAuditRecord {
         schema_version: DECISION_AUDIT_SCHEMA_VERSION,
@@ -4573,6 +4601,20 @@ fn classify_retry_delays() -> [std::time::Duration; CLASSIFY_RETRIES] {
             std::time::Duration::from_secs(2),
             std::time::Duration::from_secs(5),
             std::time::Duration::from_secs(15),
+        ]
+    }
+}
+
+/// Pauses before asking again for a second opinion the provider did not give.
+/// Short, because the message holds a classification slot meanwhile.
+fn second_opinion_retry_delays() -> [std::time::Duration; 2] {
+    // The macro for the reason given in `classify_retry_delays`.
+    if cfg!(test) {
+        [std::time::Duration::from_millis(5); 2]
+    } else {
+        [
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(5),
         ]
     }
 }
@@ -18405,9 +18447,9 @@ esac
 
         // ---- through the real entry point -------------------------------
 
-        /// A model endpoint that always answers 500, on a local port.
-        async fn model_endpoint(alternate: bool) -> String {
-            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        /// A model endpoint that answers 500, on a local port: always, or with
+        /// `first_opinion_works` only when the second opinion is asked for.
+        async fn model_endpoint(first_opinion_works: bool) -> String {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
             tokio::spawn(async move {
@@ -18416,20 +18458,21 @@ esac
                     let Ok((mut socket, _)) = listener.accept().await else {
                         return;
                     };
-                    let calls = calls.clone();
                     tokio::spawn(async move {
                         let mut seen = Vec::new();
                         let mut buffer = [0u8; 8192];
-                        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                        // Read up to the model's name, in the request's body.
+                        let asked = |seen: &[u8], model: &str| {
+                            String::from_utf8_lossy(seen)
+                                .contains(&format!("\"model\":\"{model}\""))
+                        };
+                        while !asked(&seen, "test-classifier") && !asked(&seen, "test-verifier") {
                             match socket.read(&mut buffer).await {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => seen.extend_from_slice(&buffer[..n]),
                             }
                         }
-                        // With `alternate`, every other call (the first
-                        // opinion) works and the next (the second) fails.
-                        let nth = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if alternate && nth.is_multiple_of(2) {
+                        if first_opinion_works && asked(&seen, "test-classifier") {
                             let inner = r#"{"action":"warn","category":"abuse","reason":"spam","about_nickname":false}"#;
                             let body = serde_json::json!({
                                 "status": "completed",
@@ -18557,8 +18600,12 @@ esac
 
             /// `alternate`: the first opinion works (answering "warn") and the
             /// second opinion fails.
-            async fn build(members: &[(&str, bool)], spent: bool, alternate: bool) -> Self {
-                let url = model_endpoint(alternate).await;
+            async fn build(
+                members: &[(&str, bool)],
+                spent: bool,
+                first_opinion_works: bool,
+            ) -> Self {
+                let url = model_endpoint(first_opinion_works).await;
                 Self::build_with(members, spent, url).await
             }
 
@@ -19202,7 +19249,9 @@ esac
                 assert!(before[0].clean && !before[0].pending);
                 live.send_report("REPORTER", "PROVAAAA-0-1", "PROVAAAA")
                     .await;
-                assert_eq!(model_requests(&live), if cap.is_some() { 3 } else { 4 });
+                // A failing provider is asked twice more; a spent allowance is
+                // final.
+                assert_eq!(model_requests(&live), if cap.is_some() { 3 } else { 6 });
                 assert_eq!(live.bans(), 0);
                 assert_eq!(live.ban_records("PROVAAAA"), 0);
                 let after = live.rows("PROVAAAA");
@@ -19224,7 +19273,7 @@ esac
             assert_eq!(model_requests(&live), 0);
             live.send_report("REPORTER", "OLDTIMER-0-1", "OLDTIMER")
                 .await;
-            assert_eq!(model_requests(&live), 2);
+            assert_eq!(model_requests(&live), 4, "one first opinion, three seconds");
             let later = Utc::now() + Duration::days(1);
             assert_eq!(live.state.due_low_severity(later).unwrap().len(), 1);
             let decisions = lines(&live._dir.path().join("decision-audit.jsonl"));
@@ -23664,6 +23713,8 @@ esac
             Garbage,
             /// A transport-level failure.
             Http500,
+            /// The provider refuses the request with this 4xx status.
+            Refused(u16),
             /// No answer inside the client's timeout.
             Hang,
         }
@@ -23739,14 +23790,18 @@ esac
                             )),
                             Reply::Incomplete => Some(envelope("incomplete", None)),
                             Reply::Garbage => Some(envelope("completed", Some("not json".into()))),
-                            Reply::Http500 | Reply::Hang => None,
+                            Reply::Http500 | Reply::Refused(_) | Reply::Hang => None,
+                        };
+                        let status = match script.get(nth) {
+                            Some(Reply::Refused(status)) => *status,
+                            _ => 500,
                         };
                         let reply = match body {
                             Some(body) => format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             ),
-                            None => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                            None => format!("HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                         };
                         let _ = socket.write_all(reply.as_bytes()).await;
                     });
@@ -24824,14 +24879,16 @@ esac
         }
 
         /// Every OTHER way the second opinion can fail on a severe first pass
-        /// also keeps the first pass: an HTTP error (not retried, there is no
-        /// answer to be more patient with), a timeout, a budget refusal and a
-        /// request-rate refusal.
+        /// also keeps the first pass: an HTTP error or a timeout on every attempt,
+        /// a budget refusal and a request-rate refusal (neither is retried).
         #[tokio::test]
         async fn every_kind_of_second_opinion_failure_keeps_a_severe_first_pass() {
             let http =
                 Scripted::run(vec![BAN, Reply::Http500], "NEWBIE08", false, SPAM, None).await;
-            assert_eq!(http.model_calls(), 2, "an HTTP failure is not retried");
+            assert_eq!(http.model_calls(), 4, "the second opinion is asked 3 times");
+            let note = http.record()["second_opinion_note"].to_string();
+            assert!(note.contains("HTTP 500"), "{note}");
+            assert!(note.contains("first pass stands, unconfirmed"), "{note}");
             assert_eq!(http.record()["decided_action"], "ban");
 
             let timeout =
@@ -24864,8 +24921,155 @@ esac
             assert_eq!(warn.record()["decided_action"], "warn");
         }
 
-        /// A nudge whose second opinion fails in ANY way keeps the nudge (an unusable
-        /// answer is not retried, and raises no alarm).
+        /// A provider that fails for a moment does not get a newcomer banned on
+        /// the first model's word: the second opinion is asked for again, and its
+        /// answer decides.
+        #[tokio::test]
+        async fn a_second_opinion_lost_to_an_outage_is_asked_for_again() {
+            use Reply::{Hang, Http500, Incomplete};
+            let cases: [(&str, Vec<Reply>, &str, usize); 6] = [
+                ("RETRY001", vec![BAN, Http500, ALLOW], "allow", 3),
+                ("RETRY002", vec![BAN, Hang, ALLOW], "allow", 3),
+                ("RETRY003", vec![BAN, Http500, Http500, BAN], "ban", 4),
+                // An unusable answer still gets its one larger retry, before or
+                // after an outage.
+                (
+                    "RETRY004",
+                    vec![BAN, Http500, Incomplete, ALLOW],
+                    "allow",
+                    4,
+                ),
+                (
+                    "RETRY005",
+                    vec![BAN, Incomplete, Http500, ALLOW],
+                    "allow",
+                    4,
+                ),
+                ("RETRY006", vec![WARN, Http500, ALLOW], "allow", 3),
+            ];
+            for (author, script, action, calls) in cases {
+                let run = Scripted::run(script, author, false, SPAM, None).await;
+                let record = run.record();
+                assert_eq!(record["decided_action"], action, "{author}: {record}");
+                assert_eq!(record["verifier"]["action"], action, "{author}");
+                assert_eq!(run.model_calls(), calls, "{author}");
+                assert_eq!(run.ban_calls(), usize::from(action == "ban"), "{author}");
+                let note = record["second_opinion_note"].as_str().unwrap();
+                assert!(note.contains("used the retry"), "{author}: {note}");
+                // Each run counts its alarms from zero.
+                assert_eq!(
+                    alarm_count(crate::alarm::AlarmKind::UnconfirmedBan),
+                    0,
+                    "{author}: a confirmed decision is not reported as unconfirmed"
+                );
+            }
+        }
+
+        /// Asking again cannot help when the provider refuses the request, and a
+        /// 429 can mean that the credit is spent.
+        #[tokio::test]
+        async fn a_refused_second_opinion_is_not_asked_for_again() {
+            for (author, status) in [("RETRY031", 429), ("RETRY032", 400)] {
+                let script = vec![BAN, Reply::Refused(status), ALLOW];
+                let run = Scripted::run(script, author, false, SPAM, None).await;
+                assert_eq!(run.model_calls(), 2, "{status}");
+                let record = run.record();
+                assert_eq!(record["decided_action"], "ban", "{record}");
+                let note = record["second_opinion_note"].as_str().unwrap();
+                assert!(note.contains(&status.to_string()), "{note}");
+            }
+        }
+
+        /// A timeout is the last attempt after any other failure, not only after
+        /// another timeout.
+        #[tokio::test]
+        async fn a_timeout_after_another_failure_is_the_last_attempt() {
+            for (author, failure) in [
+                ("RETRY041", Reply::Http500),
+                ("RETRY042", Reply::Incomplete),
+            ] {
+                let script = vec![BAN, failure, Reply::Hang, ALLOW];
+                let run = Scripted::run(script, author, false, SPAM, None).await;
+                assert_eq!(run.model_calls(), 3, "{author}");
+                assert_eq!(run.record()["decided_action"], "ban", "{author}");
+            }
+        }
+
+        /// The notice covers a ban that the fixed term rule made of an
+        /// unconfirmed warning, and says nothing where nobody can be banned.
+        #[tokio::test]
+        async fn the_unconfirmed_ban_notice_follows_the_final_decision_and_the_mode() {
+            let count = || alarm_count(crate::alarm::AlarmKind::UnconfirmedBan);
+            let script = vec![Reply::Verdict("warn", "nsfw")];
+            let run = Scripted::run(script, "RETRY051", false, "Child porn", None).await;
+            assert_eq!(run.record()["decided_action"], "ban");
+            assert_eq!(count(), 1, "raised to a ban by the term rule");
+            let run = Scripted::run_cfg(vec![BAN], "RETRY052", false, SPAM, |config| {
+                config.service.mode = Mode::Shadow;
+            })
+            .await;
+            assert_eq!(run.record()["decided_action"], "ban");
+            assert_eq!(count(), 0, "shadow mode bans nobody");
+        }
+
+        /// The retries end: at most two after an outage, and a second timeout is
+        /// the last attempt because each one holds a classification slot.
+        #[tokio::test]
+        async fn the_second_opinion_is_not_asked_for_without_end() {
+            use Reply::{Hang, Http500};
+            for (author, script, calls) in [
+                ("RETRY011", vec![BAN, Http500, Http500, Http500, ALLOW], 4),
+                ("RETRY012", vec![BAN, Hang, Hang, ALLOW], 3),
+            ] {
+                let run = Scripted::run(script, author, false, SPAM, None).await;
+                assert_eq!(run.model_calls(), calls, "{author}");
+                assert_eq!(run.record()["decided_action"], "ban", "{author}");
+            }
+        }
+
+        /// A newcomer's ban that no second opinion confirmed stands, and a human
+        /// is told which one to check. A confirmed ban is not reported.
+        #[tokio::test]
+        async fn an_unconfirmed_ban_of_a_newcomer_notifies() {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("hook.out");
+            let hook = dir.path().join("hook.sh");
+            std::fs::write(
+                &hook,
+                format!("#!/bin/sh\necho \"$1|$2\" >> {}\n", out.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let confirmed = Scripted::run(vec![BAN, BAN], "RETRY021", false, SPAM, None).await;
+            assert_eq!(confirmed.record()["decided_action"], "ban");
+            // Each run counts its alarms from zero.
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::UnconfirmedBan), 0);
+            let run =
+                Scripted::run_hooked(vec![BAN], "RETRY022", false, SPAM, |_| {}, Some(hook)).await;
+            let record = run.record();
+            assert_eq!(record["decided_action"], "ban", "{record}");
+            assert_eq!(alarm_count(crate::alarm::AlarmKind::UnconfirmedBan), 1);
+            let id = record["decision_id"].as_str().unwrap();
+            let mut text = String::new();
+            for _ in 0..100 {
+                text = std::fs::read_to_string(&out).unwrap_or_default();
+                if text.contains("unconfirmed_ban|") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let notice = text
+                .lines()
+                .find(|line| line.starts_with("unconfirmed_ban|"))
+                .unwrap_or_else(|| panic!("no notice: {text}"));
+            assert!(
+                notice.contains("RETRY022") && notice.contains(id),
+                "{notice}"
+            );
+        }
+
+        /// A nudge whose second opinion fails in ANY way keeps the nudge (it is
+        /// not asked for again, and raises no alarm).
         #[tokio::test]
         async fn a_nudge_with_an_unusable_second_opinion_keeps_the_nudge() {
             let before = alarm_count(crate::alarm::AlarmKind::SecondOpinionUnconfirmed);
@@ -24899,6 +25103,7 @@ esac
             )
             .await;
             assert_eq!(http.record()["decided_action"], "nudge");
+            assert_eq!(http.model_calls(), 2, "no retry for a nudge");
             let timeout = Scripted::run_cfg(
                 vec![Reply::Verdict("nudge", "off_topic"), Reply::Hang],
                 "NEWBIE97",
