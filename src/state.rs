@@ -406,6 +406,8 @@ pub struct PendingTimestampEnforcement {
     pub room_owner: String,
     pub member_id: String,
     pub target_message_id: String,
+    /// The text the notice was for. A record of it only: deadlines read the
+    /// room.
     pub target_content_hash: String,
     /// The moderator's own warning, so it can be retracted once the offending
     /// message is gone. `None` until a notice is known to have reached the
@@ -1319,6 +1321,30 @@ impl ModerationState {
         }))
     }
 
+    /// Whether a message from `author_id` was first observed before `before`,
+    /// counting deleted ones and those that have left the room history. Reads
+    /// every stored event, so it is for rare questions only.
+    pub fn has_earlier_event_from(
+        &self,
+        room_owner: &str,
+        author_id: &str,
+        before: DateTime<Utc>,
+    ) -> Result<bool> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(EVENTS)?;
+        for entry in table.iter()? {
+            let (_, value) = entry?;
+            let stored: StoredEvent = serde_json::from_slice(value.value())?;
+            if stored.message.room_owner == room_owner
+                && stored.message.author_id == author_id
+                && stored.message.first_observed_at < before
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The messages the model sees around `current`: the room's
     /// newest and the author's own newest. Other members' join notices are not
     /// conversation, and a burst of them would push out what was said, so they
@@ -1511,15 +1537,13 @@ impl ModerationState {
         // One warning per MEMBER, not per message. A wrongly-set clock dates
         // EVERY message ahead, so keying only on the message produced a public
         // warning per message: USERAL22 got two 45 seconds apart.
-        // The member already has a deadline running and the ban that follows
-        // sweeps all their messages, so a second notice adds noise and no
-        // remedy.
+        // The member already has a deadline running, and a ban that follows
+        // sweeps all their messages. If they comply instead, the runtime looks
+        // for the next offence (`follow_up_offences`).
         //
         // A flagged-site link deduplicates only against other flagged-site
         // links. Against any other reason it must not, in either direction:
-        // an unrelated pending offence would let a link through unwarned. A
-        // member's further links are not lost behind the first: once that one
-        // is resolved, the runtime looks for the next (`follow_up_flagged_links`).
+        // an unrelated pending offence would let a link through unwarned.
         let flagged = SelfDeleteReason::FlaggedSiteLink;
         let mut member_already_pending = false;
         for entry in table.iter()? {

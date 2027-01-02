@@ -486,14 +486,32 @@ it. If the first notice could not be sent, the deadline sends it again and
 starts the member's whole window over instead of removing them. After three
 repeats, each a full window apart, the offence is dropped, nobody is removed,
 and `first_notice_undelivered` is raised for a human (the member's other
-messages may need a look too: one offence is tracked at a time). If the room
-cannot be read at a deadline, a future-dated message or a reaction is dropped
-without that alarm, logged at ERROR, and nobody is removed. A flagged link is stricter:
-its notices are never repeated (next section).
+messages may need a look too: one offence is tracked at a time). A flagged link
+is stricter: its notices are never repeated (next section).
+
+Whether an offence still stands is read fresh from the room at every deadline,
+never from local state, which misses deletions and edits made during a reader
+stall or restart. Editing an image or invitation out of the message resolves it;
+an edit that keeps it does not. If the room cannot be read, nobody is removed:
+the deadline is tried again every five minutes, until a day past the offence's
+last deadline (past when it was recorded, for a rule with one deadline), and
+then the notice is withdrawn.
 
 - A send that timed out may still have posted, so a member can see the same
   notice more than once (up to four times per tracked offence), and only the
   last is retracted.
+- One notice at a time: while a member has one of these offences pending (flagged
+  links apart, see the next section), another gets no notice of its own. When
+  the first is resolved by the member, the whole room is read and their oldest
+  offending message still standing, or else a non-emoji reaction of theirs, gets
+  its own notice and whole window. Messages first seen more than an hour before
+  the resolved one (for a reaction, before its notice) are not taken up, nor is
+  a future-dated message that is no longer dated ahead of the clock by more than
+  `future_timestamp_seconds`: it has stopped holding the bottom of the room. The
+  room is read a second time to look for them; if that read fails, it is logged
+  at ERROR and not retried, and what was waiting stands until the member's next
+  offence resolves, or a human acts. Nor is anything looked for when an offence
+  is dropped rather than resolved.
 - Offences recorded in shadow mode carry no notice. After a switch to enforce
   mode, those still standing each get a notice first, however old they are,
   except flagged links, which are dropped and logged at ERROR for a human.
@@ -592,12 +610,12 @@ Residuals:
 - a message over `audit.max_message_bytes` is never recorded, so a link in it
   is not seen;
 - an author's pending record holds its message's key, so a second offence of
-  theirs on the same message (an edit that swaps the flagged link for an image
-  or invitation) is not scheduled while it stands. Reactions are keyed per
-  reactor and neither hold that key nor wait for it. The second offence is
-  deliberately not re-judged when the record resolves: by then the member may
-  be gone, and the other reasons' single short deadline would remove them
-  unseen;
+  theirs on the same message is not scheduled while it stands. Reactions are
+  keyed per reactor and neither hold that key nor wait for it. An image or
+  invitation on a message tracked for a flagged link, there from the start or
+  edited in, is deliberately not re-judged when the link's record resolves: by
+  then the member may be gone, and the other reasons' single short deadline
+  would remove them unseen;
 - between the last presence read and the ban call there are up to two
   riverctl round trips (the ban preflight and the ban), so a deletion in that
   window is not seen;

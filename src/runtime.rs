@@ -157,8 +157,15 @@ pub async fn run_moderator(config: Config) -> Result<()> {
         let timestamp_config = config.clone();
         let timestamp_state = state.clone();
         let timestamp_roster = roster.clone();
+        let timestamp_members = members.clone();
         tokio::spawn(async move {
-            timestamp_enforcement_loop(timestamp_config, timestamp_state, timestamp_roster).await
+            timestamp_enforcement_loop(
+                timestamp_config,
+                timestamp_state,
+                timestamp_roster,
+                timestamp_members,
+            )
+            .await
         });
     }
     if let Some(gkapi) = config.gkapi.clone() {
@@ -469,26 +476,16 @@ pub async fn run_moderator(config: Config) -> Result<()> {
                 for pending in
                     state.take_timestamp_enforcements_for_message(&room_owner, &message_id)?
                 {
-                    // The member may have a further flagged link waiting behind
-                    // this one (see `follow_up_flagged_links`).
-                    if follows_up(pending.reason) && !config.policy.flagged_sites.is_empty() {
-                        let follow_config = config.clone();
-                        let follow_state = state.clone();
-                        let follow_roster = roster.clone();
-                        let owner = room_owner.clone();
-                        let member = pending.member_id.clone();
-                        let target = pending.target_message_id.clone();
-                        let warned_at = pending.warned_at;
+                    // The member may have a further offence waiting behind this
+                    // one.
+                    {
+                        let config = config.clone();
+                        let state = state.clone();
+                        let roster = roster.clone();
+                        let members = members.clone();
+                        let resolved = pending.clone();
                         tokio::spawn(async move {
-                            follow_up_flagged_links(
-                                &follow_config,
-                                &follow_state,
-                                &follow_roster,
-                                &owner,
-                                &member,
-                                (&target, warned_at),
-                            )
-                            .await;
+                            follow_up_offences(&config, &state, &roster, &members, &resolved).await;
                         });
                     }
                     if let Some(warning_id) = pending.warning_message_id.as_deref() {
@@ -5484,7 +5481,7 @@ fn self_delete_reason_of(
 /// Which self-delete rule a message trips, if any. First match wins, so a
 /// message is tracked under one reason at a time; a flagged link behind an
 /// earlier reason is picked up once that reason resolves
-/// (`follow_up_flagged_links`).
+/// (`follow_up_offences`).
 fn self_delete_reason(
     content: &str,
     claimed_skew_seconds: i64,
@@ -5504,26 +5501,36 @@ fn self_delete_reason(
     }
 }
 
-/// Whether a flagged-site offence still needs its author to act, judged from
-/// the room as it is now: the message is listed, is still the member's, and
-/// its current text still links a site on the list as it stands now.
+/// Whether an offence in a message's text (an embedded image, a leaked
+/// invitation or a flagged-site link) still needs its author to act, judged
+/// from the room as it is now: the message is listed, is still the member's,
+/// and its current text still breaks that rule (for a link, with the site list
+/// as it stands now).
 ///
-/// Deliberately not local state. A deletion made during a reader stall or a
-/// restart never reaches local state, and the rule's posters are presumed
-/// innocent; a missed deletion must never become a removal (see `message_is_present_live`). The list is the whole room,
-/// not the newest 100, so a message missing from it is gone from view.
-fn flagged_link_standing_live(
+/// Deliberately not local state. A deletion or edit made during a reader stall
+/// or a restart never reaches local state, and a missed one must never become a
+/// removal (see `message_is_present_live`). The list is the whole room, not the
+/// newest 100, so a message missing from it is gone from view.
+fn offence_standing_live(
     listed: &[LiveMessage],
     message_id: &str,
     member_id: &str,
+    reason: SelfDeleteReason,
     sites: &[FlaggedSite],
 ) -> bool {
     listed
         .iter()
         .find(|message| message.message_id == message_id)
         .is_some_and(|message| {
+            let text = message.author_text();
             message.author == member_id
-                && flagged_site_link(&message.author_text(), sites).is_some()
+                && match reason {
+                    SelfDeleteReason::EmbeddedImage => contains_embedded_image(&text),
+                    SelfDeleteReason::LeakedInvitation => contains_leaked_invitation(&text),
+                    SelfDeleteReason::FlaggedSiteLink => flagged_site_link(&text, sites).is_some(),
+                    // Not offences of the text: see `handle_due`.
+                    SelfDeleteReason::FutureTimestamp | SelfDeleteReason::BadReaction => false,
+                }
         })
 }
 
@@ -5550,11 +5557,11 @@ fn asks_for_flagged_links(is_report: bool, is_deputy: bool, is_protected: bool) 
 }
 
 /// Whether a resolved offence should be followed by a look for the member's
-/// next flagged link. Every message-based reason can hide one (a message is
-/// tracked under its first matching reason only). A reaction hides none: it is
-/// tracked apart from the message it is on, and does not hold back a flagged
-/// link by the same member.
-fn follows_up(reason: SelfDeleteReason) -> bool {
+/// next flagged link (see `follow_up_offences`). Every message-based reason can
+/// hide one (a message is tracked under its first matching reason only). A
+/// reaction hides none: it is tracked apart from the message it is on, and does
+/// not hold back a flagged link by the same member.
+fn can_hide_flagged_link(reason: SelfDeleteReason) -> bool {
     reason != SelfDeleteReason::BadReaction
 }
 
@@ -5610,52 +5617,63 @@ fn build_pending(
     Some((pending, warning_text))
 }
 
-/// How far before a resolved offence a further flagged link may have been
+/// How far before a resolved offence a further offending message may have been
 /// posted and still be followed up. Bounds the follow-up to what the member
 /// posted around the offence they just answered, rather than reaching back
 /// through the whole room to a post from before the site was listed.
 const FOLLOW_UP_LOOKBACK: Duration = Duration::hours(1);
 
-/// How soon a flagged-link deadline is tried again when the room could not be
-/// read. Only reading is retried; a notice never is.
-const FLAGGED_RETRY_DELAY: Duration = Duration::minutes(5);
+/// How soon a deadline is tried again when the room could not be
+/// read. Only the reading is retried here, never a notice.
+const READ_RETRY_DELAY: Duration = Duration::minutes(5);
 
-/// How long past its last deadline a flagged-link offence is retried while the
-/// room cannot be read, before it is withdrawn.
-const FLAGGED_MAX_AGE: Duration = Duration::days(1);
+/// How long past its last deadline an offence is retried while the room
+/// cannot be read, before it is withdrawn.
+const READ_RETRY_MAX_AGE: Duration = Duration::days(1);
 
 /// Unannounced time added to a flagged link's final window before the removal
 /// read. The read is the moderator's own node's copy of the room, and a
 /// deletion made at the last minute can take this long to reach it.
 const FLAGGED_REMOVAL_SLACK: Duration = Duration::minutes(5);
 
-/// After one of a member's self-delete offences resolves, start a notice for
-/// the next flagged-site link they still have standing, if any.
+/// After a member answers one self-delete offence, start a notice for the next
+/// one they still have standing, if any.
 ///
-/// A member gets one flagged-link notice cycle at a time (see
-/// `schedule_timestamp_enforcement`), and a message carrying an earlier
-/// reason as well is tracked under that reason only. Without this, deleting
-/// the first link, or editing only the image out of a message that also links
-/// a flagged site, would leave a link standing with nothing tracking it.
+/// A member gets one notice at a time for a flagged link and one for every
+/// other reason (see `schedule_timestamp_enforcement`), and a message is
+/// tracked under its first reason only. Without this, an offence that came
+/// while another was pending would stand with nothing tracking it once the
+/// first was resolved.
 ///
-/// Only links first seen no earlier than `FOLLOW_UP_LOOKBACK` before the
-/// resolved offence's message are taken up, and never a deputy's or protected
-/// member's, matching who the rule asks in the first place.
-async fn follow_up_flagged_links(
+/// - After any reason but a flagged link: the member's next offence other than
+///   a flagged link. A flagged link holds back no other reason, except on its
+///   own message, which is deliberately not judged again (see
+///   `docs/THREAT_MODEL.md`).
+/// - After any reason but a reaction: their next flagged link, never a
+///   deputy's or protected member's, matching who that rule asks.
+///
+/// Only messages first seen no earlier than `FOLLOW_UP_LOOKBACK` before the
+/// resolved offence are taken up.
+async fn follow_up_offences(
     config: &Config,
     state: &ModerationState,
     roster: &tokio::sync::RwLock<RoomRoster>,
-    room_owner: &str,
-    member_id: &str,
-    resolved: (&str, DateTime<Utc>),
+    members: &MemberRegistry,
+    resolved: &PendingTimestampEnforcement,
 ) {
     // Each follow-up lists the whole room, and the delete handler spawns them
     // per deletion, so they are serialized rather than allowed to pile up.
     static FOLLOW_UPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    if config.service.mode != Mode::Enforce || config.policy.flagged_sites.is_empty() || {
-        let roster = roster.read().await;
-        config.room.protected_block(member_id, None) || roster.deputies.contains(member_id)
-    } {
+    if config.service.mode != Mode::Enforce {
+        return;
+    }
+    let (room_owner, member_id) = (resolved.room_owner.as_str(), resolved.member_id.as_str());
+    let look_for_others = resolved.reason != SelfDeleteReason::FlaggedSiteLink;
+    let look_for_links = can_hide_flagged_link(resolved.reason)
+        && !config.policy.flagged_sites.is_empty()
+        && !config.room.protected_block(member_id, None)
+        && !roster.read().await.deputies.contains(member_id);
+    if !look_for_others && !look_for_links {
         return;
     }
     let Ok(_permit) = FOLLOW_UPS.acquire().await else {
@@ -5664,26 +5682,46 @@ async fn follow_up_flagged_links(
     // Anchored on when the resolved offence's message was first seen, not on
     // when its notice went out: a follow-up's notice is always "now", so
     // anchoring on it would let the window drift past links a member posted
-    // in one burst.
-    let (resolved_message_id, resolved_warned_at) = resolved;
-    let anchor = state
-        .first_observed_at(room_owner, resolved_message_id)
-        .ok()
-        .flatten()
-        .unwrap_or(resolved_warned_at)
-        .min(resolved_warned_at);
+    // in one burst. A reaction's message is somebody else's, of any age, so
+    // there the notice is the anchor.
+    let observed_at = match resolved.reason {
+        SelfDeleteReason::BadReaction => None,
+        _ => state
+            .first_observed_at(room_owner, &resolved.target_message_id)
+            .ok()
+            .flatten(),
+    };
+    let anchor = observed_at
+        .unwrap_or(resolved.warned_at)
+        .min(resolved.warned_at);
     let listed = match list_room_messages_live(&config.river, room_owner).await {
         Ok(listed) => listed,
         Err(error) => {
             tracing::error!(
                 error = %format!("{error:#}"),
                 member_id,
-                "could not read the room to look for further flagged links"
+                "could not read the room to look for further offences"
             );
             return;
         }
     };
     let since = anchor - FOLLOW_UP_LOOKBACK;
+    // Before the links: a message with both an image and a link is tracked for
+    // the image first, as `self_delete_reason` orders them.
+    if look_for_others {
+        if let Err(error) =
+            notice_next_offence(config, state, members, resolved, &listed, since).await
+        {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                member_id,
+                "failed to start enforcement for a further offence"
+            );
+        }
+    }
+    if !look_for_links {
+        return;
+    }
     for message_id in flagged_messages_of(&listed, member_id, &config.policy.flagged_sites) {
         let message = match state.current_message(room_owner, message_id, member_id) {
             Ok(Some(message)) => message,
@@ -5716,6 +5754,101 @@ async fn follow_up_flagged_links(
             );
         }
     }
+}
+
+/// `is_first_message` for a follow-up, which reads the author's tenure rather
+/// than observing them again. As there, no message is the first without a key,
+/// or before the registry keeps tenure by key (`MemberRegistry::observe`).
+///
+/// Earlier messages are looked for among all those received, deleted ones too:
+/// the offence just resolved may have been the earlier one. That also settles
+/// it for an author the registry has not observed yet, because their message is
+/// still waiting to be processed.
+fn is_members_first(
+    state: &ModerationState,
+    members: &MemberRegistry,
+    message: &VerifiedMessage,
+) -> Result<bool> {
+    let key = message.author_verifying_key.as_deref();
+    if key.is_none_or(str::is_empty) || !members.is_snapshotted(&message.room_owner)? {
+        return Ok(false);
+    }
+    let tenure = members.get(&message.room_owner, &message.author_id, key)?;
+    if tenure.is_some_and(|tenure| !is_first_message(message, &tenure, false)) {
+        return Ok(false);
+    }
+    Ok(!state.has_earlier_event_from(
+        &message.room_owner,
+        &message.author_id,
+        message.first_observed_at,
+    )?)
+}
+
+/// Start a notice for the member's oldest standing offence other than a
+/// flagged link, if they have one: a message first, then a reaction (which has
+/// no time of its own, so `since` does not apply to it). `listed` is the room
+/// as it is now, because local state misses deletions.
+async fn notice_next_offence(
+    config: &Config,
+    state: &ModerationState,
+    members: &MemberRegistry,
+    resolved: &PendingTimestampEnforcement,
+    listed: &[LiveMessage],
+    since: DateTime<Utc>,
+) -> Result<()> {
+    let (room_owner, member_id) = (resolved.room_owner.as_str(), resolved.member_id.as_str());
+    for live in listed.iter().filter(|live| live.author == member_id) {
+        // Not in local state (deleted a moment ago, or never recorded): try the
+        // member's next one.
+        let Some(message) = state.current_message(room_owner, &live.message_id, member_id)? else {
+            continue;
+        };
+        if message.first_observed_at < since {
+            continue;
+        }
+        // As the room shows it, which an edit not yet handled can change.
+        let message = VerifiedMessage {
+            content: live.content.clone(),
+            mentions: live.mentions.clone(),
+            ..message
+        };
+        let first_message =
+            is_routine_join_notice(&message) && is_members_first(state, members, &message)?;
+        // Skew counted from now, not from when the message came: one whose time
+        // has come no longer pins itself to the bottom of the room, and a
+        // member with a wrong clock is not asked about each of them in turn.
+        let skew_seconds = (message.author_claimed_at - Utc::now()).num_seconds();
+        let Some(reason) =
+            self_delete_reason_of(&message, skew_seconds, &config.policy, false, first_message)
+        else {
+            continue;
+        };
+        if begin_self_delete_enforcement(config, state, &message, skew_seconds, reason).await? {
+            return Ok(());
+        }
+    }
+    if config.room.protected_block(member_id, None) {
+        return Ok(());
+    }
+    for live in listed {
+        for (emoji, members) in &live.reactors {
+            if crate::emoji::reaction_problem(emoji).is_some()
+                && members.iter().any(|id| id == member_id)
+                && begin_reaction_enforcement(
+                    config,
+                    state,
+                    room_owner,
+                    &live.message_id,
+                    emoji,
+                    member_id,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The first deadline, the ban deadline if the reason has a second notice,
@@ -5799,13 +5932,16 @@ fn window_minutes(seconds: u64) -> u64 {
 ///
 /// Only the author can delete a message, so asking is the only remedy available
 /// short of removing the account.
+///
+/// `false` when nothing was started because an offence already pending holds
+/// this one back; `follow_up_offences` looks for it once that one is resolved.
 async fn begin_self_delete_enforcement(
     config: &Config,
     state: &ModerationState,
     message: &VerifiedMessage,
     claimed_skew_seconds: i64,
     reason: SelfDeleteReason,
-) -> Result<()> {
+) -> Result<bool> {
     // A message the deterministic rules flag is not clean, whatever a model
     // later says of it (sponsorship reads this).
     record_message_judgment(
@@ -5834,7 +5970,7 @@ async fn begin_self_delete_enforcement(
     // Reserve BEFORE sending, so a redelivery cannot warn the same message
     // twice, and so a crash between send and store cannot re-warn on restart.
     if !state.schedule_timestamp_enforcement(&pending)? {
-        return Ok(());
+        return Ok(false);
     }
     if reason == SelfDeleteReason::FlaggedSiteLink {
         // The site's name goes to the log only; the notice never names it.
@@ -5853,7 +5989,7 @@ async fn begin_self_delete_enforcement(
             ?reason,
             "self-delete offence observed; no action outside enforce mode"
         );
-        return Ok(());
+        return Ok(true);
     }
     let warning_message_id = send_fixed_reply(
         &config.river,
@@ -5872,7 +6008,7 @@ async fn begin_self_delete_enforcement(
         &config.policy,
     );
     if !store_first_notice(config, state, &stored).await? {
-        return Ok(());
+        return Ok(true);
     }
     tracing::warn!(
         member_id = %stored.member_id,
@@ -5882,7 +6018,7 @@ async fn begin_self_delete_enforcement(
         retractable = stored.warning_message_id.is_some(),
         "warned a message that must be self-deleted; deadline started"
     );
-    Ok(())
+    Ok(true)
 }
 
 /// The record with its deadlines counted from now: each notice gives the member
@@ -6075,6 +6211,8 @@ async fn resend_first_notice(
 /// message would render the notice under an innocent party's post -- the same
 /// wrong-person attribution that makes the reaction event's `author` field a
 /// trap (it names the message author, never the reactor).
+///
+/// Returns what `begin_self_delete_enforcement` does.
 async fn begin_reaction_enforcement(
     config: &Config,
     state: &ModerationState,
@@ -6082,7 +6220,7 @@ async fn begin_reaction_enforcement(
     message_id: &str,
     emoji: &str,
     member_id: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let pending = PendingTimestampEnforcement {
         reason: SelfDeleteReason::BadReaction,
         room_owner: room_owner.to_owned(),
@@ -6104,14 +6242,14 @@ async fn begin_reaction_enforcement(
     // stream re-sends the FULL reactions map on every change to a message, so
     // the same offending reaction is seen again on each subsequent reaction.
     if !state.schedule_timestamp_enforcement(&pending)? {
-        return Ok(());
+        return Ok(false);
     }
     if config.service.mode != Mode::Enforce {
         tracing::info!(
             member_id,
             "non-emoji reaction observed; no action outside enforce mode"
         );
-        return Ok(());
+        return Ok(true);
     }
     let warning_message_id = send_reaction_notice(config, room_owner, member_id).await?;
     let stored = with_fresh_deadlines(
@@ -6122,7 +6260,7 @@ async fn begin_reaction_enforcement(
         &config.policy,
     );
     if !store_first_notice(config, state, &stored).await? {
-        return Ok(());
+        return Ok(true);
     }
     tracing::warn!(
         member_id = %stored.member_id,
@@ -6130,7 +6268,7 @@ async fn begin_reaction_enforcement(
         retractable = stored.warning_message_id.is_some(),
         "warned a non-emoji reaction; deadline started"
     );
-    Ok(())
+    Ok(true)
 }
 
 /// Never let a stale `ban_after` collapse the escalation window to nothing.
@@ -6169,6 +6307,7 @@ async fn timestamp_enforcement_loop(
     config: Arc<Config>,
     state: Arc<ModerationState>,
     roster: Arc<tokio::sync::RwLock<RoomRoster>>,
+    members: Arc<MemberRegistry>,
 ) {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -6180,7 +6319,7 @@ async fn timestamp_enforcement_loop(
             }
         };
         for pending in due {
-            handle_due(&config, &state, &roster, pending).await;
+            handle_due(&config, &state, &roster, &members, pending).await;
         }
     }
 }
@@ -6193,6 +6332,7 @@ async fn handle_due(
     config: &Config,
     state: &ModerationState,
     roster: &tokio::sync::RwLock<RoomRoster>,
+    members: &MemberRegistry,
     pending: PendingTimestampEnforcement,
 ) {
     // Neither escalation nor the ban call further down may run
@@ -6249,13 +6389,6 @@ async fn handle_due(
     // for a message that was deleted minutes ago). A reaction is
     // identified by (message, emoji, member) rather than by an ID of
     // its own, hence the separate call.
-    //
-    // EmbeddedImage and LeakedInvitation stay on the LOCAL-state
-    // check deliberately -- do NOT widen this to a blanket `_` arm.
-    // For these two an edit that removes the image or the link is
-    // compliance, and the local check sees it (it compares the content
-    // hash). `message_is_present_live` matches by message ID only, so
-    // it would ban a member who had edited the offence away.
     let presence = match (&pending.reason, pending.reaction_emoji.as_deref()) {
         (SelfDeleteReason::BadReaction, Some(emoji)) => reaction_is_present(
             &config.river,
@@ -6266,22 +6399,6 @@ async fn handle_due(
         )
         .await
         .map_err(|error| anyhow::anyhow!("{error:#}")),
-        // A flagged-site link is judged from the whole room as it is
-        // now, never local state: see `flagged_link_standing_live`. An
-        // edit that keeps the link is not compliance; one that removes
-        // it is, and so is the site coming off the list.
-        (SelfDeleteReason::FlaggedSiteLink, _) => {
-            list_room_messages_live(&config.river, &pending.room_owner)
-                .await
-                .map(|listed| {
-                    flagged_link_standing_live(
-                        &listed,
-                        &pending.target_message_id,
-                        &pending.member_id,
-                        &config.policy.flagged_sites,
-                    )
-                })
-        }
         (SelfDeleteReason::FutureTimestamp, _) => message_is_present_live(
             &config.river,
             &pending.room_owner,
@@ -6289,12 +6406,20 @@ async fn handle_due(
         )
         .await
         .map_err(|error| anyhow::anyhow!("{error:#}")),
-        _ => state.message_is_current(
-            &pending.room_owner,
-            &pending.target_message_id,
-            &pending.member_id,
-            &pending.target_content_hash,
-        ),
+        // An offence in the text is judged by the text as it is now: an edit
+        // that removes it is compliance, and one that keeps it is not. So is a
+        // site coming off the flagged list.
+        _ => list_room_messages_live(&config.river, &pending.room_owner)
+            .await
+            .map(|listed| {
+                offence_standing_live(
+                    &listed,
+                    &pending.target_message_id,
+                    &pending.member_id,
+                    pending.reason,
+                    &config.policy.flagged_sites,
+                )
+            }),
     };
     let still_present = match presence {
         Ok(present) => present,
@@ -6303,52 +6428,46 @@ async fn handle_due(
                 error = %format!("{error:#}"),
                 "timestamp enforcement preflight failed; refusing to act"
             );
-            // A flagged link is retried rather than dropped. Presence
-            // is re-read on every attempt, so a retry never acts on a
-            // stale answer, while dropping would leave the link up and
-            // its notice orphaned with nothing tracking either.
-            if pending.reason == SelfDeleteReason::FlaggedSiteLink {
-                // Not forever: a read that keeps failing for a day past the
-                // last deadline means it is no longer being moderated, so the
-                // notice is withdrawn rather than left standing indefinitely.
-                // Anchored on `ban_after`, which a retry never moves; the
-                // retry below rewrites `enforce_after`, so anchoring on that
-                // would push the limit forward with every failure.
-                let last_deadline = pending.ban_after.unwrap_or(pending.warned_at);
-                if Utc::now() > last_deadline + FLAGGED_MAX_AGE {
-                    tracing::error!(
-                        member_id = %pending.member_id,
-                        "room unreadable for a flagged link's whole lifetime; withdrawn"
-                    );
-                    withdraw_offence(config, state, &pending).await;
-                    return;
-                }
-                let retry = PendingTimestampEnforcement {
-                    enforce_after: Utc::now() + FLAGGED_RETRY_DELAY,
-                    ..pending.clone()
-                };
-                // `Ok(false)`: resolved or replaced meanwhile, so the key is
-                // left alone. `Err`: the record is kept and retried next tick.
-                if let Err(error) = state.advance_timestamp_enforcement(&retry) {
-                    tracing::error!(
-                        error = %format!("{error:#}"),
-                        "could not re-arm a flagged link after a failed read"
-                    );
-                }
+            // Retried rather than dropped. Presence is re-read on every
+            // attempt, so a retry never acts on a stale answer, while dropping
+            // would leave the offence up, its notice orphaned, and whatever it
+            // held back forgotten.
+            //
+            // Not forever: a read that keeps failing for a day past the last
+            // deadline means the room is no longer being moderated, so the
+            // notice is withdrawn rather than left standing indefinitely.
+            // Anchored on `ban_after` or `warned_at`, which a retry never
+            // moves; the retry below rewrites `enforce_after`, so anchoring on
+            // that would push the limit forward with every failure.
+            let last_deadline = pending.ban_after.unwrap_or(pending.warned_at);
+            if Utc::now() > last_deadline + READ_RETRY_MAX_AGE {
+                tracing::error!(
+                    member_id = %pending.member_id,
+                    reason = ?pending.reason,
+                    "room unreadable for a day past an offence's deadline; withdrawn"
+                );
+                withdraw_offence(config, state, &pending).await;
                 return;
             }
-            let _ = state.clear_timestamp_enforcement_if_same(&pending);
+            let retry = PendingTimestampEnforcement {
+                enforce_after: Utc::now() + READ_RETRY_DELAY,
+                ..pending.clone()
+            };
+            // `Ok(false)`: resolved or replaced meanwhile, so the key is left
+            // alone. `Err`: the record is kept and retried next tick.
+            if let Err(error) = state.advance_timestamp_enforcement(&retry) {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "could not re-arm an offence after a failed read"
+                );
+            }
             return;
         }
     };
 
     if !still_present {
-        // They complied. For BadReaction and for EmbeddedImage/
-        // LeakedInvitation (still on the local-state check above),
-        // this also covers "edited it away" -- an edit changes the
-        // stored content hash, which reads as no-longer-current. For
-        // FlaggedSiteLink, an edit counts only if it removed the link
-        // (see `flagged_link_standing_live`). NOT
+        // They complied. For an offence in the text, an edit counts if it
+        // removed the offence (see `offence_standing_live`). NOT
         // true for FutureTimestamp: `message_is_present_live` matches
         // by message ID only, so only deletion clears it -- correct,
         // since an edit that leaves the claimed timestamp untouched
@@ -6369,20 +6488,10 @@ async fn handle_due(
             "offending message deleted or fixed by its author; warning retracted"
         );
         let _ = state.clear_timestamp_enforcement_if_same(&pending);
-        // An edit can resolve this offence and leave a flagged link in
-        // the same message, and a member's further links wait behind
-        // their first. Either way, look for the next one now.
-        if follows_up(pending.reason) {
-            follow_up_flagged_links(
-                config,
-                state,
-                roster,
-                &pending.room_owner,
-                &pending.member_id,
-                (&pending.target_message_id, pending.warned_at),
-            )
-            .await;
-        }
+        // An edit can resolve this offence and leave another in the same
+        // message, and a member's further offences wait behind their first.
+        // Either way, look for the next one now.
+        follow_up_offences(config, state, roster, members, &pending).await;
         return;
     }
 
@@ -11539,32 +11648,24 @@ mod tests {
         let squashed = squashed_production_source();
         assert!(
             squashed.contains(
-                "(SelfDeleteReason::FlaggedSiteLink,_)=>{list_room_messages_live(&config.river,\
-                 &pending.room_owner).await.map(|listed|{flagged_link_standing_live(&listed,\
-                 &pending.target_message_id,&pending.member_id,&config.policy.flagged_sites,)})}"
+                "_=>list_room_messages_live(&config.river,&pending.room_owner).await\
+                 .map(|listed|{offence_standing_live(&listed,&pending.target_message_id,\
+                 &pending.member_id,pending.reason,&config.policy.flagged_sites,)})"
             ),
-            "a flagged link's presence must be judged from the live room, on the warned \
+            "an offence in the text must be judged from the live room, on the warned \
              message and member -- local state misses deletions"
         );
         // The sweep hands every due record to `handle_due`, which is where the
         // decision lives.
         assert!(
-            squashed.contains("forpendingindue{handle_due(&config,&state,&roster,pending).await;}"),
+            squashed.contains(
+                "forpendingindue{handle_due(&config,&state,&roster,&members,pending).await;}"
+            ),
             "the sweep loop must hand every due record to handle_due"
         );
         let loop_start = squashed
             .find("asyncfnhandle_due(")
             .expect("the per-record sweep body exists");
-        let flagged_arm = squashed[loop_start..]
-            .find("(SelfDeleteReason::FlaggedSiteLink,_)=>")
-            .expect("the flagged arm exists");
-        let fallback_arm = squashed[loop_start..]
-            .find("_=>state.message_is_current(")
-            .expect("the local fallback exists");
-        assert!(
-            flagged_arm < fallback_arm,
-            "the flagged arm must come before the local-state fallback, or it never runs"
-        );
         // The delivered-notice gate must end the iteration, before the ban.
         let gate = squashed[loop_start..]
             .find("if!removal_permitted(&pending){")
@@ -11583,9 +11684,9 @@ mod tests {
             "the delivered-notice gate must skip the ban, not fall through to it"
         );
         assert_eq!(
-            squashed.matches("iffollows_up(pending.reason)").count(),
-            2,
-            "both the sweep and the delete handler must follow up via follows_up"
+            squashed.matches("follow_up_offences(").count(),
+            3,
+            "defined once, and called by both the sweep and the delete handler"
         );
         assert!(
             squashed.contains(
@@ -11703,6 +11804,7 @@ mod tests {
             content: content.into(),
             mentions: None,
             author_verifying_key: None,
+            reactors: Default::default(),
         }
     }
 
@@ -11739,30 +11841,83 @@ mod tests {
         let sites = quillboard();
         let linked = format!("look freenet:{QUILLBOARD}/");
         let room = [live("1", "OTHER", "hi"), live("2", "MEMBER", &linked)];
-        assert!(flagged_link_standing_live(&room, "2", "MEMBER", &sites));
+        assert!(offence_standing_live(
+            &room,
+            "2",
+            "MEMBER",
+            SelfDeleteReason::FlaggedSiteLink,
+            &sites
+        ));
         let kept = [live(
             "2",
             "MEMBER",
             &format!("edited, still freenet:{QUILLBOARD}"),
         )];
         assert!(
-            flagged_link_standing_live(&kept, "2", "MEMBER", &sites),
+            offence_standing_live(
+                &kept,
+                "2",
+                "MEMBER",
+                SelfDeleteReason::FlaggedSiteLink,
+                &sites
+            ),
             "an edit that keeps the link is not compliance"
         );
         let removed = [live("2", "MEMBER", "edited the link out")];
-        assert!(!flagged_link_standing_live(&removed, "2", "MEMBER", &sites));
+        assert!(!offence_standing_live(
+            &removed,
+            "2",
+            "MEMBER",
+            SelfDeleteReason::FlaggedSiteLink,
+            &sites
+        ));
         assert!(
-            !flagged_link_standing_live(&room[..1], "2", "MEMBER", &sites),
+            !offence_standing_live(
+                &room[..1],
+                "2",
+                "MEMBER",
+                SelfDeleteReason::FlaggedSiteLink,
+                &sites
+            ),
             "deleted"
         );
         assert!(
-            !flagged_link_standing_live(&room, "2", "MEMBER", &[]),
+            !offence_standing_live(&room, "2", "MEMBER", SelfDeleteReason::FlaggedSiteLink, &[]),
             "site unflagged"
         );
         assert!(
-            !flagged_link_standing_live(&room, "2", "SOMEONE", &sites),
+            !offence_standing_live(
+                &room,
+                "2",
+                "SOMEONE",
+                SelfDeleteReason::FlaggedSiteLink,
+                &sites
+            ),
             "not the warned member's message"
         );
+    }
+
+    /// An image or an invitation stands by its own rule, not by the other's.
+    #[test]
+    fn a_text_offence_stands_only_by_its_own_rule() {
+        use SelfDeleteReason::*;
+        let room = [
+            live("image", "MEMBER", "![](https://example.com/a.png)"),
+            live(
+                "invitation",
+                "MEMBER",
+                "https://example.com/?invitation=abc",
+            ),
+            live("plain", "MEMBER", "hello"),
+        ];
+        let stands = |id, member, reason| offence_standing_live(&room, id, member, reason, &[]);
+        assert!(stands("image", "MEMBER", EmbeddedImage));
+        assert!(!stands("image", "MEMBER", LeakedInvitation));
+        assert!(!stands("image", "SOMEONE", EmbeddedImage));
+        assert!(stands("invitation", "MEMBER", LeakedInvitation));
+        assert!(!stands("invitation", "MEMBER", EmbeddedImage));
+        assert!(!stands("plain", "MEMBER", EmbeddedImage));
+        assert!(!stands("gone", "MEMBER", EmbeddedImage));
     }
 
     #[test]
@@ -11807,9 +11962,12 @@ mod tests {
             SelfDeleteReason::LeakedInvitation,
             SelfDeleteReason::FlaggedSiteLink,
         ] {
-            assert!(follows_up(reason), "{reason:?} can hide a flagged link");
+            assert!(
+                can_hide_flagged_link(reason),
+                "{reason:?} can hide a flagged link"
+            );
         }
-        assert!(!follows_up(SelfDeleteReason::BadReaction));
+        assert!(!can_hide_flagged_link(SelfDeleteReason::BadReaction));
 
         let record = |reason, notice: Option<&str>, final_sent| PendingTimestampEnforcement {
             reason,
@@ -12450,13 +12608,9 @@ mod tests {
         // flag, which routinely lags a real deletion across a reader stall
         // for as long as the loop's own reservation state persists.
         //
-        // EmbeddedImage/LeakedInvitation deliberately keep the LOCAL check
-        // (see the production code's own comment on this match): the live
-        // check matches by message ID only, so it cannot see that an offence
-        // was edited away. So this pin asserts exact PER-ARM routing rather than a
-        // blanket "local cache never appears in this function" claim, which
-        // would wrongly fail now that the local check legitimately remains
-        // for two of the three message-based reasons.
+        // The offences in a message's text are judged from the live text, so
+        // that an edit counts (pinned in
+        // `self_delete_wiring_uses_the_tested_stages`).
         assert!(
             squashed[loop_body_start..].contains(
                 "(SelfDeleteReason::FutureTimestamp,_)=>message_is_present_live(&config.river,\
@@ -12466,15 +12620,6 @@ mod tests {
              room/id (not some other field), not local state -- this is the exact path that \
              banned member USERAE22 production despite them having deleted the \
              flagged message"
-        );
-        assert!(
-            squashed[loop_body_start..].contains(
-                "_=>state.message_is_current(&pending.room_owner,&pending.target_message_id,\
-                 &pending.member_id,&pending.target_content_hash,)"
-            ),
-            "EmbeddedImage and LeakedInvitation must keep the local-state presence check -- \
-             the live check matches by message ID only, so it would ban a member who had \
-             edited the image or the invitation away"
         );
         // `still_present` gates retract-vs-escalate below (`Ok(present) =>
         // present`, then `if !still_present { retract } else { escalate }`).
@@ -13607,26 +13752,29 @@ mod tests {
                 ..live("1", "MEMBER", &text)
             }]
         };
-        assert!(!flagged_link_standing_live(
+        assert!(!offence_standing_live(
             &with(Some("nickname")),
             "1",
             "MEMBER",
+            SelfDeleteReason::FlaggedSiteLink,
             &sites
         ));
         assert_eq!(
             flagged_messages_of(&with(Some("nickname")), "MEMBER", &sites).count(),
             0
         );
-        assert!(flagged_link_standing_live(
+        assert!(offence_standing_live(
             &with(Some("snapshot")),
             "1",
             "MEMBER",
+            SelfDeleteReason::FlaggedSiteLink,
             &sites
         ));
-        assert!(flagged_link_standing_live(
+        assert!(offence_standing_live(
             &with(None),
             "1",
             "MEMBER",
+            SelfDeleteReason::FlaggedSiteLink,
             &sites
         ));
     }
@@ -13887,6 +14035,9 @@ mod tests {
         assert!(delete_arm.contains(
             "forpendinginstate.take_timestamp_enforcements_for_message(&room_owner,&message_id)?{"
         ));
+        // And looks for the next offence each of them held back.
+        assert!(delete_arm
+            .contains("follow_up_offences(&config,&state,&roster,&members,&resolved).await;"));
 
         // Bans made by anyone are read from the room's ban list when a room
         // change calls for it (see `RosterWork::note`), never inferred from
@@ -14463,7 +14614,7 @@ mod tests {
         assert!(expiry.contains("expire_name_notices(&config,&state).await;"));
     }
     /// Behavioural tests for the flagged-link rule's async paths
-    /// (`handle_due`, `follow_up_flagged_links`, `begin_self_delete_enforcement`)
+    /// (`handle_due`, `follow_up_offences`, `begin_self_delete_enforcement`)
     /// against a fake riverctl. Each test owns its state and the fake's control
     /// directory (`--config-dir`), where the fake logs every call it receives and
     /// reads what to answer.
@@ -14567,6 +14718,7 @@ esac
             config: Config,
             state: ModerationState,
             roster: tokio::sync::RwLock<RoomRoster>,
+            members: MemberRegistry,
         }
 
         const OFF_TOPIC: &str = "OFFTOPICKEY";
@@ -16747,7 +16899,7 @@ esac
             rig.state.record_message(signed, 100, 4096).unwrap();
             let due = due_flagged("m", true, Some("n1"));
             rig.seed(&due);
-            handle_due(&rig.config, &rig.state, &rig.roster, due).await;
+            handle_due(&rig.config, &rig.state, &rig.roster, &rig.members, due).await;
             let bans = rig.calls_matching("member ban");
             assert_eq!(bans.len(), 1, "{:?}", rig.calls());
             assert!(bans[0].contains(" KEYREAL "), "{bans:?}");
@@ -17678,7 +17830,7 @@ esac
             rig.set_list(&[("m", MEMBER, &content)]);
             let due = due_flagged("m", true, Some("n1"));
             rig.seed(&due);
-            handle_due(&rig.config, &rig.state, &rig.roster, due).await;
+            handle_due(&rig.config, &rig.state, &rig.roster, &rig.members, due).await;
             assert!(rig.calls_matching("member ban").is_empty());
             assert_eq!(deleted_ids(&rig), ["n1"], "the notice comes down");
             assert!(rig.pending().is_empty());
@@ -17758,7 +17910,7 @@ esac
             // Just due: nothing is banned and the notice stands, to be retried.
             let due = due_flagged("m", true, Some("n1"));
             rig.seed(&due);
-            handle_due(&rig.config, &rig.state, &rig.roster, due).await;
+            handle_due(&rig.config, &rig.state, &rig.roster, &rig.members, due).await;
             assert!(rig.calls_matching("member ban").is_empty());
             assert!(deleted_ids(&rig).is_empty());
             assert_eq!(rig.pending().len(), 1);
@@ -17770,7 +17922,7 @@ esac
                 .take_timestamp_enforcements_for_message(OWNER, "m")
                 .unwrap();
             rig.seed(&late);
-            handle_due(&rig.config, &rig.state, &rig.roster, late).await;
+            handle_due(&rig.config, &rig.state, &rig.roster, &rig.members, late).await;
             assert!(rig.calls_matching("member ban").is_empty());
             assert_eq!(deleted_ids(&rig), ["n1"]);
             assert!(rig.pending().is_empty());
@@ -18933,6 +19085,7 @@ esac
                     mut config,
                     state,
                     roster,
+                    ..
                 } = rig;
                 if spent {
                     config.limits.daily_budget_microusd = 0;
@@ -23372,7 +23525,9 @@ esac
             // Alarm counters this test thread reads are its own.
             crate::alarm::scoped();
             let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+            let members = MemberRegistry::open(&dir.path().join("rig-members.redb")).unwrap();
             Rig {
+                members,
                 _dir: dir,
                 control,
                 config,
@@ -23431,6 +23586,13 @@ esac
             fn record(&self, id: &str, member: &str, observed_ago: Duration, content: &str) {
                 self.record_at(id, member, Utc::now() - observed_ago, content);
             }
+            fn record_edit(&self, id: &str, content: &str) {
+                let message = VerifiedMessage {
+                    edited: true,
+                    ..verified(id, content)
+                };
+                self.state.record_message(message, 100, 4096).unwrap();
+            }
             fn pending(&self) -> Vec<PendingTimestampEnforcement> {
                 self.state
                     .due_timestamp_enforcements(Utc::now() + Duration::days(30))
@@ -23443,18 +23605,32 @@ esac
             /// `handle_due` as one sweep tick does.
             async fn sweep(&self, pending: PendingTimestampEnforcement) {
                 self.seed(&pending);
-                handle_due(&self.config, &self.state, &self.roster, pending).await;
-            }
-            async fn follow_up(&self) {
-                follow_up_flagged_links(
+                handle_due(
                     &self.config,
                     &self.state,
                     &self.roster,
-                    OWNER,
-                    MEMBER,
-                    ("resolved", Utc::now()),
+                    &self.members,
+                    pending,
                 )
                 .await;
+            }
+            /// Follow up a flagged link whose notice went out at `warned_at`.
+            async fn follow_up_from(&self, warned_at: DateTime<Utc>) {
+                let resolved = PendingTimestampEnforcement {
+                    warned_at,
+                    ..due_flagged("resolved", false, None)
+                };
+                follow_up_offences(
+                    &self.config,
+                    &self.state,
+                    &self.roster,
+                    &self.members,
+                    &resolved,
+                )
+                .await;
+            }
+            async fn follow_up(&self) {
+                self.follow_up_from(Utc::now()).await;
             }
         }
 
@@ -23495,7 +23671,7 @@ esac
             }
         }
 
-        // ---------------- follow_up_flagged_links ----------------
+        // ---------------- follow_up_offences: flagged links ----------------
 
         /// The first candidate inside the lookback is taken up; one before it
         /// is not, and the per-member reservation refuses the rest.
@@ -23534,15 +23710,7 @@ esac
             rig.record_at("old", MEMBER, edge - Duration::seconds(1), &content);
             rig.record_at("edge", MEMBER, edge, &content);
             rig.set_list(&[("old", MEMBER, &content), ("edge", MEMBER, &content)]);
-            follow_up_flagged_links(
-                &rig.config,
-                &rig.state,
-                &rig.roster,
-                OWNER,
-                MEMBER,
-                ("resolved", resolved_at),
-            )
-            .await;
+            rig.follow_up_from(resolved_at).await;
             let replies = rig.calls_matching("message reply");
             assert_eq!(replies.len(), 1, "{replies:?}");
             assert!(replies[0].contains("-- edge "), "{replies:?}");
@@ -23808,7 +23976,7 @@ esac
             assert!(retried.enforce_after > Utc::now(), "re-armed");
             // A day and more later, still unreadable.
             let much_later = PendingTimestampEnforcement {
-                ban_after: Some(Utc::now() - FLAGGED_MAX_AGE - Duration::minutes(1)),
+                ban_after: Some(Utc::now() - READ_RETRY_MAX_AGE - Duration::minutes(1)),
                 enforce_after: Utc::now() - Duration::seconds(1),
                 ..retried
             };
@@ -23867,7 +24035,7 @@ esac
             rig.flag("list_fail");
             // A day past its LAST deadline; the age is not counted from the
             // first notice, or a long configured window would be cut short.
-            let long_past = Utc::now() - FLAGGED_MAX_AGE - Duration::minutes(1);
+            let long_past = Utc::now() - READ_RETRY_MAX_AGE - Duration::minutes(1);
             let pending = PendingTimestampEnforcement {
                 warned_at: long_past - Duration::hours(1),
                 enforce_after: long_past,
@@ -23895,7 +24063,7 @@ esac
             other.ban_after = None;
             other.enforce_after = Utc::now() + Duration::hours(1);
             rig.seed(&other);
-            handle_due(&rig.config, &rig.state, &rig.roster, due).await;
+            handle_due(&rig.config, &rig.state, &rig.roster, &rig.members, due).await;
             let bans = rig.calls_matching("member ban");
             assert_eq!(bans.len(), 1, "{:?}", rig.calls());
             assert!(bans[0].contains(&format!("{OWNER} {MEMBER} ")), "{bans:?}");
@@ -24085,7 +24253,14 @@ esac
         async fn sweep_pending(rig: &Rig) {
             let mut pending = rig.pending();
             assert_eq!(pending.len(), 1, "{pending:?}");
-            handle_due(&rig.config, &rig.state, &rig.roster, pending.remove(0)).await;
+            handle_due(
+                &rig.config,
+                &rig.state,
+                &rig.roster,
+                &rig.members,
+                pending.remove(0),
+            )
+            .await;
         }
 
         /// A room listing where `member` has the reaction `text` on message `m`.
@@ -24097,6 +24272,9 @@ esac
             std::fs::write(rig.control.join("list.json"), json.to_string()).unwrap();
         }
 
+        /// Breaks the image and the invitation rule alike.
+        const OFFENDING: &str = "![](https://example.com/?invitation=abc)";
+
         /// Start an offence for `reason` whose first notice cannot be sent.
         async fn begin_with_failing_notice(reason: SelfDeleteReason) -> Rig {
             let rig = rig(Vec::new());
@@ -24107,8 +24285,8 @@ esac
                 begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER)
                     .await
             } else {
-                let message = verified("m", "offending");
-                rig.set_list(&[("m", MEMBER, "offending")]);
+                let message = verified("m", OFFENDING);
+                rig.set_list(&[("m", MEMBER, OFFENDING)]);
                 rig.state
                     .record_message(message.clone(), 100, 4096)
                     .unwrap();
@@ -24312,7 +24490,7 @@ esac
                 warning_message_id: None,
                 ..rig.pending().remove(0)
             };
-            handle_due(&rig.config, &rig.state, &rig.roster, stale).await;
+            handle_due(&rig.config, &rig.state, &rig.roster, &rig.members, stale).await;
             assert!(rig.pending()[0].warning_message_id.is_some());
             sweep_pending(&rig).await;
             assert_eq!(deleted_ids(&rig), ["sent-1"]);
@@ -24440,7 +24618,7 @@ esac
                 .expect("the reaction is tracked");
             let notice = reaction.warning_message_id.clone().unwrap();
             // The listing shows no reactions, so the reactor complied.
-            handle_due(&rig.config, &rig.state, &rig.roster, reaction).await;
+            handle_due(&rig.config, &rig.state, &rig.roster, &rig.members, reaction).await;
             assert_eq!(deleted_ids(&rig), [notice]);
             let left = rig.pending();
             assert_eq!(left.len(), 1);
@@ -24486,6 +24664,526 @@ esac
             assert_eq!(listed.len(), 1);
             let calls = rig.calls();
             assert!(calls[0].contains("--limit 1000000"), "{calls:?}");
+        }
+
+        // ---------------- offences held back behind another ----------------
+
+        const IMAGE: &str = "![](https://example.com/a.png)";
+
+        /// Post an embedded image as `process_message` handles one: recorded,
+        /// then offered for enforcement.
+        async fn post_image(rig: &Rig, id: &str) {
+            rig.record(id, MEMBER, Duration::zero(), IMAGE);
+            begin_self_delete_enforcement(
+                &rig.config,
+                &rig.state,
+                &verified(id, IMAGE),
+                0,
+                SelfDeleteReason::EmbeddedImage,
+            )
+            .await
+            .unwrap();
+        }
+
+        /// Offences are noticed one at a time, and none is forgotten: each one
+        /// held back gets its own notice and whole window once the one before
+        /// it is resolved.
+        #[tokio::test]
+        async fn offences_held_back_by_a_reaction_are_noticed_one_at_a_time() {
+            let rig = rig(Vec::new());
+            begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER)
+                .await
+                .unwrap();
+            post_image(&rig, "b").await;
+            post_image(&rig, "c").await;
+            assert!(
+                rig.calls_matching("message reply").is_empty(),
+                "one notice at a time: {:?}",
+                rig.calls()
+            );
+
+            // The reaction is withdrawn: the first image is taken up, and the
+            // second still waits.
+            rig.set_list(&[
+                ("m", "OTHER", "x"),
+                ("b", MEMBER, IMAGE),
+                ("c", MEMBER, IMAGE),
+            ]);
+            let before = Utc::now();
+            sweep_pending(&rig).await;
+            let replies = rig.calls_matching("message reply");
+            assert_eq!(replies.len(), 1, "{:?}", rig.calls());
+            assert!(replies[0].contains("-- b "), "{replies:?}");
+            let pending = rig.pending();
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            assert_eq!(pending[0].target_message_id, "b");
+            assert_eq!(pending[0].reason, SelfDeleteReason::EmbeddedImage);
+            assert!(pending[0].warning_message_id.is_some());
+            assert!(
+                pending[0].enforce_after
+                    >= before
+                        + Duration::seconds(rig.config.policy.embedded_image_grace_seconds as i64)
+            );
+
+            // The first image is edited away: now the second.
+            rig.record_edit("b", "sorry");
+            rig.set_list(&[("b", MEMBER, "sorry"), ("c", MEMBER, IMAGE)]);
+            sweep_pending(&rig).await;
+            let replies = rig.calls_matching("message reply");
+            assert_eq!(replies.len(), 2, "{:?}", rig.calls());
+            assert!(replies[1].contains("-- c "), "{replies:?}");
+            let pending = rig.pending();
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            assert_eq!(pending[0].target_message_id, "c");
+            assert!(rig.calls_matching("member ban").is_empty());
+        }
+
+        /// A resolved offence of `reason` by `MEMBER`, already off the books.
+        fn resolved_offence(reason: SelfDeleteReason) -> PendingTimestampEnforcement {
+            PendingTimestampEnforcement {
+                reason,
+                warned_at: Utc::now(),
+                ..due_flagged("resolved", false, None)
+            }
+        }
+
+        async fn follow_up_after(rig: &Rig, reason: SelfDeleteReason) {
+            let resolved = resolved_offence(reason);
+            follow_up_offences(
+                &rig.config,
+                &rig.state,
+                &rig.roster,
+                &rig.members,
+                &resolved,
+            )
+            .await;
+        }
+
+        /// A deleted message frees the next offence too, whichever of the
+        /// reasons that share one notice it was for.
+        #[tokio::test]
+        async fn a_deleted_offence_is_followed_by_the_next_one() {
+            for reason in [
+                SelfDeleteReason::FutureTimestamp,
+                SelfDeleteReason::EmbeddedImage,
+                SelfDeleteReason::LeakedInvitation,
+            ] {
+                let rig = rig(Vec::new());
+                rig.record("a", MEMBER, Duration::zero(), "offending");
+                begin_self_delete_enforcement(
+                    &rig.config,
+                    &rig.state,
+                    &verified("a", "offending"),
+                    0,
+                    reason,
+                )
+                .await
+                .unwrap();
+                post_image(&rig, "b").await;
+                assert_eq!(rig.pending().len(), 1, "{reason:?}");
+                rig.set_list(&[("b", MEMBER, IMAGE)]);
+                let taken = rig
+                    .state
+                    .take_timestamp_enforcements_for_message(OWNER, "a")
+                    .unwrap();
+                assert_eq!(taken.len(), 1, "{reason:?}");
+                follow_up_offences(
+                    &rig.config,
+                    &rig.state,
+                    &rig.roster,
+                    &rig.members,
+                    &taken[0],
+                )
+                .await;
+                let pending = rig.pending();
+                assert_eq!(pending.len(), 1, "{reason:?}: {pending:?}");
+                assert_eq!(pending[0].target_message_id, "b", "{reason:?}");
+            }
+        }
+
+        /// An edit that leaves the image in place is no compliance: the member
+        /// is removed at the deadline their notice gave. One that swaps it for
+        /// an invitation is a new offence, with its own notice.
+        #[tokio::test]
+        async fn an_edit_must_remove_the_offence() {
+            for (edited, removed) in [
+                (format!("{IMAGE} now with a caption"), true),
+                ("https://example.com/?invitation=abc".to_owned(), false),
+            ] {
+                let rig = rig(Vec::new());
+                post_image(&rig, "a").await;
+                rig.record_edit("a", &edited);
+                rig.set_list(&[("a", MEMBER, &edited)]);
+                sweep_pending(&rig).await;
+                assert_eq!(
+                    rig.calls_matching("member ban").len(),
+                    usize::from(removed),
+                    "{edited}"
+                );
+                assert_eq!(
+                    rig.calls_matching("message reply").len(),
+                    if removed { 1 } else { 2 },
+                    "{edited}"
+                );
+                if !removed {
+                    let pending = rig.pending();
+                    assert_eq!(pending.len(), 1);
+                    assert_eq!(pending[0].reason, SelfDeleteReason::LeakedInvitation);
+                    assert!(pending[0].enforce_after > Utc::now());
+                }
+            }
+        }
+
+        /// The room decides at the deadline, not local state, which misses what
+        /// happens while the reader is stalled: a member who deleted the
+        /// message, or edited the image out of it, is not removed.
+        #[tokio::test]
+        async fn compliance_the_reader_missed_is_no_removal() {
+            // What local state holds throughout, and the room's text after the
+            // member complied (`None`: deleted).
+            for (stored, after) in [(IMAGE, None), ("hello", Some("hello")), (IMAGE, Some("ok"))] {
+                let rig = rig(Vec::new());
+                rig.record("b", MEMBER, Duration::zero(), stored);
+                rig.set_list(&[("b", MEMBER, IMAGE)]);
+                follow_up_after(&rig, SelfDeleteReason::BadReaction).await;
+                let notice = rig.pending()[0].warning_message_id.clone().unwrap();
+                match after {
+                    Some(text) => rig.set_list(&[("b", MEMBER, text)]),
+                    None => rig.set_list(&[]),
+                }
+                sweep_pending(&rig).await;
+                assert!(
+                    rig.calls_matching("member ban").is_empty(),
+                    "{stored} then {after:?}"
+                );
+                assert_eq!(deleted_ids(&rig), [notice]);
+                assert!(rig.pending().is_empty());
+            }
+        }
+
+        /// A deadline that cannot read the room keeps the offence, whatever its
+        /// reason, so what it holds back is not forgotten either.
+        #[tokio::test]
+        async fn an_unreadable_room_keeps_the_offence_and_what_waits_behind_it() {
+            for reason in UNFLAGGED_REASONS {
+                let rig = rig(Vec::new());
+                rig.record("b", MEMBER, Duration::zero(), IMAGE);
+                let ban_after = (reason == SelfDeleteReason::FutureTimestamp)
+                    .then(|| Utc::now() + Duration::minutes(2));
+                rig.seed(&PendingTimestampEnforcement {
+                    warning_message_id: Some("n1".into()),
+                    reaction_emoji: (reason == SelfDeleteReason::BadReaction)
+                        .then(|| "text".to_owned()),
+                    ban_after,
+                    ..resolved_offence(reason)
+                });
+                rig.flag("list_fail");
+                sweep_pending(&rig).await;
+                let pending = rig.pending();
+                assert_eq!(pending.len(), 1, "{reason:?}");
+                assert!(
+                    pending[0].enforce_after > Utc::now() + Duration::minutes(4),
+                    "{reason:?}"
+                );
+                assert_eq!(rig.calls().len(), 1, "{reason:?}: {:?}", rig.calls());
+
+                std::fs::remove_file(rig.control.join("list_fail")).unwrap();
+                rig.set_list(&[("b", MEMBER, IMAGE)]);
+                sweep_pending(&rig).await;
+                assert_eq!(deleted_ids(&rig), ["n1"], "{reason:?}");
+                let pending = rig.pending();
+                assert_eq!(pending.len(), 1, "{reason:?}");
+                assert_eq!(pending[0].target_message_id, "b", "{reason:?}");
+            }
+        }
+
+        /// A rule with one deadline is not retried for ever either: a day after
+        /// the offence was recorded the notice is withdrawn, without removal.
+        #[tokio::test]
+        async fn a_single_deadline_offence_is_withdrawn_after_an_unreadable_day() {
+            for (age, kept) in [(Duration::hours(23), true), (Duration::hours(25), false)] {
+                let rig = rig(Vec::new());
+                rig.flag("list_fail");
+                rig.sweep(PendingTimestampEnforcement {
+                    warning_message_id: Some("n1".into()),
+                    warned_at: Utc::now() - age,
+                    ban_after: None,
+                    ..resolved_offence(SelfDeleteReason::EmbeddedImage)
+                })
+                .await;
+                assert_eq!(rig.pending().len(), usize::from(kept), "{age}");
+                assert_eq!(deleted_ids(&rig).is_empty(), kept, "{age}");
+                assert!(rig.calls_matching("member ban").is_empty());
+            }
+        }
+
+        /// A second offence waits while one is pending, even when a follow-up
+        /// runs meanwhile, and a message whose key a flagged link holds does
+        /// not stop the search for the next.
+        #[tokio::test]
+        async fn a_follow_up_adds_no_second_notice_and_passes_over_a_held_key() {
+            let rig = rig(quillboard());
+            post_image(&rig, "a").await;
+            rig.record("b", MEMBER, Duration::zero(), IMAGE);
+            rig.set_list(&[("a", MEMBER, IMAGE), ("b", MEMBER, IMAGE)]);
+            follow_up_after(&rig, SelfDeleteReason::BadReaction).await;
+            assert_eq!(rig.calls_matching("message reply").len(), 1);
+            assert_eq!(rig.pending().len(), 1);
+
+            rig.state
+                .take_timestamp_enforcements_for_message(OWNER, "a")
+                .unwrap();
+            rig.seed(&due_flagged("a", false, Some("n1")));
+            follow_up_after(&rig, SelfDeleteReason::BadReaction).await;
+            let image = rig
+                .pending()
+                .into_iter()
+                .find(|pending| pending.reason == SelfDeleteReason::EmbeddedImage)
+                .expect("the next image is taken up");
+            assert_eq!(image.target_message_id, "b");
+        }
+
+        /// A reaction held back behind a message is taken up when no message is
+        /// left, and never for a protected member.
+        #[tokio::test]
+        async fn a_held_back_reaction_is_noticed() {
+            for protected in [false, true] {
+                let mut rig = rig(Vec::new());
+                if protected {
+                    rig.config.room.protected_member_ids = vec![MEMBER.into()];
+                }
+                list_with_reaction(&rig, MEMBER);
+                follow_up_after(&rig, SelfDeleteReason::EmbeddedImage).await;
+                let pending = rig.pending();
+                assert_eq!(pending.len(), usize::from(!protected), "{pending:?}");
+                assert_eq!(notices_sent(&rig), usize::from(!protected));
+                if let Some(pending) = pending.first() {
+                    assert_eq!(pending.reason, SelfDeleteReason::BadReaction);
+                    assert_eq!(pending.reaction_emoji.as_deref(), Some("text"));
+                }
+            }
+            // Of several, one at a time: withdrawing it brings up the next.
+            let several = rig(Vec::new());
+            let list = |emojis: &[&str]| {
+                let reactors: serde_json::Map<_, _> = emojis
+                    .iter()
+                    .map(|emoji| (emoji.to_string(), serde_json::json!([MEMBER])))
+                    .collect();
+                let json = serde_json::json!([{
+                    "message_id": "m", "author": "OTHER", "content": "x", "reactors": reactors
+                }]);
+                std::fs::write(several.control.join("list.json"), json.to_string()).unwrap();
+            };
+            list(&["one", "two"]);
+            follow_up_after(&several, SelfDeleteReason::EmbeddedImage).await;
+            assert_eq!(several.pending()[0].reaction_emoji.as_deref(), Some("one"));
+            list(&["two"]);
+            sweep_pending(&several).await;
+            assert_eq!(several.pending().len(), 1);
+            assert_eq!(several.pending()[0].reaction_emoji.as_deref(), Some("two"));
+            // An ordinary emoji, or somebody else's reaction, is no offence.
+            for (emoji, member) in [("\u{1F44D}", MEMBER), ("text", "OTHER")] {
+                let rig = rig(Vec::new());
+                let json = serde_json::json!([{
+                    "message_id": "m", "author": "OTHER", "content": "x",
+                    "reactors": {emoji: [member]}
+                }]);
+                std::fs::write(rig.control.join("list.json"), json.to_string()).unwrap();
+                follow_up_after(&rig, SelfDeleteReason::EmbeddedImage).await;
+                assert_eq!(notices_sent(&rig), 0, "{emoji} by {member}");
+            }
+        }
+
+        /// Judged on the room as it is now: an offence deleted or edited away,
+        /// another member's, or one from long before the resolved offence is
+        /// not taken up.
+        #[tokio::test]
+        async fn only_the_members_own_standing_recent_offences_are_taken_up() {
+            let rig = rig(Vec::new());
+            for id in ["gone", "edited"] {
+                rig.record(id, MEMBER, Duration::zero(), IMAGE);
+            }
+            rig.record("theirs", "OTHER", Duration::zero(), IMAGE);
+            rig.record("old", MEMBER, Duration::minutes(61), IMAGE);
+            // A reaction on a message far older than its notice does not widen
+            // the window.
+            rig.record("resolved", "OTHER", Duration::days(3), "x");
+            rig.set_list(&[
+                ("old", MEMBER, IMAGE),
+                ("edited", MEMBER, "fine now"),
+                ("theirs", "OTHER", IMAGE),
+            ]);
+            follow_up_after(&rig, SelfDeleteReason::BadReaction).await;
+            assert_eq!(notices_sent(&rig), 0, "{:?}", rig.calls());
+            assert!(rig.pending().is_empty());
+        }
+
+        /// A held-back future-dated message is taken up only while it is still
+        /// dated ahead, and River's own join notice never is.
+        #[tokio::test]
+        async fn a_future_dated_message_is_taken_up_while_still_ahead() {
+            let now = Utc::now();
+            let post = |id: &str, content: &str, claimed_at, observed_at| VerifiedMessage {
+                author_claimed_at: claimed_at,
+                first_observed_at: observed_at,
+                author_verifying_key: Some("KEY".into()),
+                mentions: Some(Vec::new()),
+                ..verified(id, content)
+            };
+            let ahead = now + Duration::hours(2);
+            let seen = now - Duration::minutes(10);
+            for (message, taken_up) in [
+                (post("m", "hi", ahead, seen), true),
+                (post("m", "hi", now + Duration::seconds(200), seen), false),
+                (post("m", JOIN_NOTICE, ahead, seen), false),
+            ] {
+                let rig = rig(Vec::new());
+                rig.members
+                    .bootstrap_room(OWNER, ["HOLDER".to_owned()], now)
+                    .unwrap();
+                rig.members
+                    .snapshot_roster(OWNER, [("HOLDER".to_owned(), "OTHERKEY".to_owned())])
+                    .unwrap();
+                rig.state
+                    .record_message(message.clone(), 100, 4096)
+                    .unwrap();
+                rig.set_list(&[("m", MEMBER, &message.content)]);
+                follow_up_after(&rig, SelfDeleteReason::BadReaction).await;
+                let pending = rig.pending();
+                assert_eq!(pending.len(), usize::from(taken_up), "{message:?}");
+                if let Some(pending) = pending.first() {
+                    assert_eq!(pending.reason, SelfDeleteReason::FutureTimestamp);
+                    assert!(pending.ban_after.is_some());
+                }
+            }
+        }
+
+        /// The same words typed later on are no join notice, and are taken up
+        /// whichever record remembers that the member is not new.
+        #[tokio::test]
+        async fn a_typed_join_notice_is_taken_up() {
+            let now = Utc::now();
+            let seen = now - Duration::minutes(10);
+            let earlier = now - Duration::minutes(20);
+            #[derive(Debug, PartialEq)]
+            enum Known {
+                /// A real join notice: nothing came before it.
+                No,
+                /// The registry observed an earlier message.
+                Registry,
+                /// Present when the registry was created.
+                Bootstrapped,
+                /// Only the event of an earlier, deleted message: it was not
+                /// processed before the follow-up ran.
+                DeletedEvent,
+                /// The registry does not keep tenure by key yet.
+                Unsnapshotted,
+                /// River reported no key.
+                Keyless,
+            }
+            for known in [
+                Known::No,
+                Known::Registry,
+                Known::Bootstrapped,
+                Known::DeletedEvent,
+                Known::Unsnapshotted,
+                Known::Keyless,
+            ] {
+                let rig = rig(Vec::new());
+                let present = if known == Known::Bootstrapped {
+                    MEMBER
+                } else {
+                    "HOLDER"
+                };
+                rig.members
+                    .bootstrap_room(OWNER, [present.to_owned()], now)
+                    .unwrap();
+                if known != Known::Unsnapshotted {
+                    rig.members
+                        .snapshot_roster(OWNER, [(present.to_owned(), "KEY".to_owned())])
+                        .unwrap();
+                }
+                if known == Known::Registry {
+                    rig.members
+                        .observe(OWNER, MEMBER, Some("KEY"), earlier)
+                        .unwrap();
+                }
+                if known == Known::DeletedEvent {
+                    rig.record_at("a", MEMBER, earlier, IMAGE);
+                    rig.state.record_deletion(OWNER, "a", now).unwrap();
+                }
+                let key = (known != Known::Keyless).then(|| "KEY".to_owned());
+                rig.members
+                    .observe(OWNER, MEMBER, key.as_deref(), seen)
+                    .unwrap();
+                let typed = VerifiedMessage {
+                    author_claimed_at: now + Duration::hours(2),
+                    first_observed_at: seen,
+                    author_verifying_key: key,
+                    mentions: Some(Vec::new()),
+                    ..verified("m", JOIN_NOTICE)
+                };
+                rig.state.record_message(typed, 100, 4096).unwrap();
+                rig.set_list(&[("m", MEMBER, JOIN_NOTICE)]);
+                follow_up_after(&rig, SelfDeleteReason::EmbeddedImage).await;
+                assert_eq!(
+                    rig.pending().len(),
+                    usize::from(known != Known::No),
+                    "{known:?}"
+                );
+            }
+        }
+
+        /// A message with both an image and a flagged link is tracked for the
+        /// image, and does not hold back the next link.
+        #[tokio::test]
+        async fn flagged_links_keep_their_own_notice() {
+            let both = format!("{IMAGE} {}", linked());
+            let rig = rig(quillboard());
+            rig.record("b", MEMBER, Duration::zero(), &both);
+            rig.record("c", MEMBER, Duration::zero(), &linked());
+            rig.set_list(&[("b", MEMBER, &both), ("c", MEMBER, &linked())]);
+            follow_up_after(&rig, SelfDeleteReason::EmbeddedImage).await;
+            let mut pending: Vec<_> = rig
+                .pending()
+                .into_iter()
+                .map(|pending| (pending.target_message_id, pending.reason))
+                .collect();
+            pending.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(
+                pending,
+                [
+                    ("b".to_owned(), SelfDeleteReason::EmbeddedImage),
+                    ("c".to_owned(), SelfDeleteReason::FlaggedSiteLink)
+                ]
+            );
+        }
+
+        /// A flagged link holds back no other reason, so its end starts none.
+        #[tokio::test]
+        async fn a_resolved_flagged_link_starts_only_flagged_links() {
+            let rig = rig(quillboard());
+            rig.record("b", MEMBER, Duration::zero(), IMAGE);
+            rig.set_list(&[("b", MEMBER, IMAGE)]);
+            follow_up_after(&rig, SelfDeleteReason::FlaggedSiteLink).await;
+            assert!(rig.pending().is_empty());
+        }
+
+        #[tokio::test]
+        async fn no_offence_is_taken_up_unread_or_outside_enforce_mode() {
+            for shadow in [false, true] {
+                let mut rig = rig(Vec::new());
+                rig.record("b", MEMBER, Duration::zero(), IMAGE);
+                rig.set_list(&[("b", MEMBER, IMAGE)]);
+                if shadow {
+                    rig.config.service.mode = Mode::Shadow;
+                } else {
+                    rig.flag("list_fail");
+                }
+                follow_up_after(&rig, SelfDeleteReason::EmbeddedImage).await;
+                assert!(rig.pending().is_empty());
+                assert_eq!(notices_sent(&rig), 0);
+            }
         }
 
         // ---- second opinions that cannot be obtained -----------------------
@@ -24752,6 +25450,7 @@ esac
                     mut config,
                     state,
                     roster,
+                    ..
                 } = rig;
                 tweak(&mut config);
                 let members = MemberRegistry::open(&_dir.path().join("members.redb")).unwrap();

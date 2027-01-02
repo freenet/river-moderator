@@ -1671,6 +1671,9 @@ pub struct LiveMessage {
     /// The author's full verifying key, when River reports it.
     #[serde(default)]
     pub author_verifying_key: Option<String>,
+    /// Who set each reaction on the message, by member ID.
+    #[serde(default)]
+    pub reactors: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl LiveMessage {
