@@ -712,6 +712,18 @@ pub struct NicknameObservation {
     pub legacy_label: Option<String>,
 }
 
+/// Whether `ours` may replace or clear the `stored` record at its key: the same
+/// offence, from no earlier a try, and not missing a notice recorded since.
+fn is_current_copy(
+    ours: &PendingTimestampEnforcement,
+    stored: &PendingTimestampEnforcement,
+) -> bool {
+    stored.member_id == ours.member_id
+        && stored.warned_at == ours.warned_at
+        && stored.notice_resends <= ours.notice_resends
+        && (stored.warning_message_id.is_none() || ours.warning_message_id.is_some())
+}
+
 fn default_self_delete_reason() -> SelfDeleteReason {
     SelfDeleteReason::FutureTimestamp
 }
@@ -1565,11 +1577,7 @@ impl ModerationState {
         let still_current = match table.get(key.as_str())? {
             Some(value) => {
                 let current: PendingTimestampEnforcement = serde_json::from_slice(value.value())?;
-                current.member_id == pending.member_id
-                    && current.warned_at == pending.warned_at
-                    && current.notice_resends <= pending.notice_resends
-                    && (current.warning_message_id.is_none()
-                        || pending.warning_message_id.is_some())
+                is_current_copy(pending, &current)
             }
             None => false,
         };
@@ -1664,9 +1672,11 @@ impl ModerationState {
     }
 
     /// Clear the pending record at `pending`'s key only if it is still the
-    /// same offence (`member_id` + `warned_at`, as in
+    /// same offence and has not moved on (as in
     /// `advance_timestamp_enforcement`). A record that has since been replaced
-    /// at the same key is left alone. Returns whether anything was cleared.
+    /// at the same key, or has gained a notice the caller does not know of and
+    /// so could not take down, is left alone for the next sweep. Returns whether
+    /// anything was cleared.
     pub fn clear_timestamp_enforcement_if_same(
         &self,
         pending: &PendingTimestampEnforcement,
@@ -1677,7 +1687,7 @@ impl ModerationState {
         let same = match table.get(key.as_str())? {
             Some(value) => {
                 let current: PendingTimestampEnforcement = serde_json::from_slice(value.value())?;
-                current.member_id == pending.member_id && current.warned_at == pending.warned_at
+                is_current_copy(pending, &current)
             }
             None => false,
         };

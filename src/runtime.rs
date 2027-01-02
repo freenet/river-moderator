@@ -5691,10 +5691,13 @@ async fn begin_self_delete_enforcement(
     .await?;
     // Re-store with the warning's own ID, which proves it was delivered and
     // lets it be retracted later.
-    let stored = PendingTimestampEnforcement {
-        warning_message_id,
-        ..pending
-    };
+    let stored = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            warning_message_id,
+            ..pending
+        },
+        &config.policy,
+    );
     if !store_first_notice(config, state, &stored).await? {
         return Ok(());
     }
@@ -5709,9 +5712,30 @@ async fn begin_self_delete_enforcement(
     Ok(())
 }
 
+/// The record with its deadlines counted from now: each notice gives the member
+/// the whole window it states, however long the send took.
+fn with_fresh_deadlines(
+    record: PendingTimestampEnforcement,
+    policy: &crate::config::PolicyConfig,
+) -> PendingTimestampEnforcement {
+    let (grace, ban_grace) = match self_delete_stage(record.reason, policy) {
+        Some((grace, ban_grace, _)) => (grace, ban_grace),
+        // A reaction has one deadline of its own.
+        None => (policy.bad_reaction_grace_seconds, None),
+    };
+    let now = Utc::now();
+    PendingTimestampEnforcement {
+        enforce_after: now + Duration::seconds(grace as i64),
+        escalated: false,
+        ban_after: ban_grace.map(|secs| now + Duration::seconds(secs as i64)),
+        final_notice_sent: false,
+        ..record
+    }
+}
+
 /// Record a first notice that has just been posted. `false` when the offence
-/// resolved, or was noticed again, during the send. Whenever the notice cannot be recorded it is taken
-/// down, because nothing else could ever retract it.
+/// resolved, or was noticed again, during the send. Whenever the notice cannot
+/// be recorded it is taken down, because nothing else could ever retract it.
 async fn store_first_notice(
     config: &Config,
     state: &ModerationState,
@@ -5778,15 +5802,6 @@ async fn resend_first_notice(
     state: &ModerationState,
     pending: PendingTimestampEnforcement,
 ) {
-    let stage = match pending.reason {
-        SelfDeleteReason::BadReaction => Some((config.policy.bad_reaction_grace_seconds, None, "")),
-        reason => self_delete_stage(reason, &config.policy),
-    };
-    let Some((grace, ban_grace, warning_text)) = stage else {
-        // Every reason but a reaction has a stage.
-        withdraw_offence(config, state, &pending).await;
-        return;
-    };
     if config.room.protected_block(&pending.member_id, None) {
         tracing::info!(
             member_id = %pending.member_id,
@@ -5810,22 +5825,15 @@ async fn resend_first_notice(
         withdraw_offence(config, state, &pending).await;
         return;
     }
-    let restarted = |record: PendingTimestampEnforcement| {
-        let now = Utc::now();
-        PendingTimestampEnforcement {
-            enforce_after: now + Duration::seconds(grace as i64),
-            escalated: false,
-            ban_after: ban_grace.map(|secs| now + Duration::seconds(secs as i64)),
-            final_notice_sent: false,
-            ..record
-        }
-    };
     // Count the try and move the deadline BEFORE sending, so neither a failed
     // send nor a crash can repeat the notice on every sweep.
-    let repeat = restarted(PendingTimestampEnforcement {
-        notice_resends: pending.notice_resends + 1,
-        ..pending
-    });
+    let repeat = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            notice_resends: pending.notice_resends + 1,
+            ..pending
+        },
+        &config.policy,
+    );
     match state.advance_timestamp_enforcement(&repeat) {
         Ok(true) => {}
         // Resolved, replaced, or its first notice landed after all.
@@ -5839,16 +5847,17 @@ async fn resend_first_notice(
             return;
         }
     }
-    let sent = if repeat.reason == SelfDeleteReason::BadReaction {
-        send_reaction_notice(config, &repeat.room_owner, &repeat.member_id).await
-    } else {
-        send_fixed_reply(
-            &config.river,
-            &repeat.room_owner,
-            &repeat.target_message_id,
-            warning_text,
-        )
-        .await
+    let sent = match self_delete_stage(repeat.reason, &config.policy) {
+        Some((_, _, warning_text)) => {
+            send_fixed_reply(
+                &config.river,
+                &repeat.room_owner,
+                &repeat.target_message_id,
+                warning_text,
+            )
+            .await
+        }
+        None => send_reaction_notice(config, &repeat.room_owner, &repeat.member_id).await,
     };
     let warning_message_id = match sent {
         Ok(id) => id,
@@ -5863,11 +5872,13 @@ async fn resend_first_notice(
             return;
         }
     };
-    // The member gets the whole window, counted from after the send.
-    let stored = restarted(PendingTimestampEnforcement {
-        warning_message_id,
-        ..repeat
-    });
+    let stored = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            warning_message_id,
+            ..repeat
+        },
+        &config.policy,
+    );
     match store_first_notice(config, state, &stored).await {
         Ok(true) => tracing::warn!(
             member_id = %stored.member_id,
@@ -5930,10 +5941,13 @@ async fn begin_reaction_enforcement(
         return Ok(());
     }
     let warning_message_id = send_reaction_notice(config, room_owner, member_id).await?;
-    let stored = PendingTimestampEnforcement {
-        warning_message_id,
-        ..pending
-    };
+    let stored = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            warning_message_id,
+            ..pending
+        },
+        &config.policy,
+    );
     if !store_first_notice(config, state, &stored).await? {
         return Ok(());
     }
@@ -23867,6 +23881,48 @@ esac
             let record = rig.pending().remove(0);
             assert!(record.warning_message_id.is_some());
             assert!(record.enforce_after >= released_at + Duration::seconds(grace as i64));
+        }
+
+        /// So does the first one: a send slower than the grace must not leave a
+        /// deadline that has already passed.
+        #[tokio::test]
+        async fn a_slow_first_notice_still_gives_the_whole_window() {
+            let mut rig = rig(Vec::new());
+            rig.config.policy.bad_reaction_grace_seconds = 2;
+            rig.flag("send_hold");
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let released_at = Utc::now();
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+                released_at
+            };
+            let (begun, released_at) = tokio::join!(
+                begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER),
+                release
+            );
+            begun.unwrap();
+            assert!(rig.pending()[0].enforce_after >= released_at + Duration::seconds(2));
+        }
+
+        /// The sweep read the record before its first notice was stored, and
+        /// finds the member has complied. It must not clear the record blind:
+        /// the next sweep takes the notice down.
+        #[tokio::test]
+        async fn a_sweep_with_a_stale_record_does_not_orphan_the_first_notice() {
+            let rig = rig(Vec::new());
+            rig.set_list(&[("m", MEMBER, "x")]);
+            begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER)
+                .await
+                .unwrap();
+            let stale = PendingTimestampEnforcement {
+                warning_message_id: None,
+                ..rig.pending().remove(0)
+            };
+            handle_due(&rig.config, &rig.state, &rig.roster, stale).await;
+            assert!(rig.pending()[0].warning_message_id.is_some());
+            sweep_pending(&rig).await;
+            assert_eq!(deleted_ids(&rig), ["sent-1"]);
+            assert!(rig.pending().is_empty());
         }
 
         /// A first send slower than its deadline: the sweep has sent the notice
