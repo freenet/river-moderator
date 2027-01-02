@@ -419,7 +419,7 @@ impl RiverReader {
 /// never seen at all: `--initial-messages 0` meant every reconnect opened a
 /// small hole, and the idle timeout was opening a few hundred a day.
 ///
-/// Replaying is cheap and safe. `ModerationState::record_event` returns
+/// Replaying is cheap and safe. `ModerationState::record_message` returns
 /// `EventDisposition::Duplicate` for a message whose content hash is unchanged,
 /// and the runtime skips those before acquiring a permit or calling a model.
 pub fn spawn_reader(config: &RiverConfig, room_owner: &str, backfill: u32) -> Result<RiverReader> {

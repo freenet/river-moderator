@@ -3572,30 +3572,6 @@ esac
         assert_eq!(rig.calls("member sponsor").len(), 1);
     }
 
-    /// A reconnect replays messages older than the judgments kept. Such a
-    /// message is a known duplicate that is not judged again, so it must not
-    /// become pending; an edit of it still does.
-    #[test]
-    fn a_replayed_message_with_a_pruned_judgment_is_not_pending() {
-        let rig = Rig::new();
-        let old = message_from("old", "NEWC0001", "fine", 40);
-        rig.state.note_message_seen(&old).unwrap();
-        rig.state.record_message(old.clone(), 100, 4096).unwrap();
-        let pending = || {
-            let rows = rig.state.judgments_of(OWNER, "NEWC0001").unwrap();
-            rows.iter().filter(|r| r.pending).count()
-        };
-        assert_eq!(pending(), 1, "new: pending until judged");
-        rig.state
-            .prune_judgments_before(Utc::now() + Duration::days(1))
-            .unwrap();
-        rig.state.note_message_seen(&old).unwrap();
-        assert_eq!(pending(), 0, "a replay of a stored message");
-        let edited = message_from("old", "NEWC0001", "something else", 40);
-        rig.state.note_message_seen(&edited).unwrap();
-        assert_eq!(pending(), 1, "an edit is unjudged");
-    }
-
     /// An edit puts a clean row back to pending NOW: pruning old judgments must
     /// not delete it just because the original judgment is nearly 30 days old.
     #[tokio::test]

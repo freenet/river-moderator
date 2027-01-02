@@ -210,7 +210,12 @@ Residuals in the lenient direction:
 - a reconnect asks for the room's last 1000 messages, which is more than the
   rooms it runs in retain. Messages that left the room during a longer gap are
   never judged. If none of the ten oldest messages replayed was seen before, the
-  `messages_maybe_missed` alarm says so. The first connection after a start
+  `messages_maybe_missed` alarm says so. A replayed message that a model request
+  cap refuses is not tried again; the cap's own alarm reports it. For two minutes
+  after a reconnect that followed a reader failure the newcomer fallback does not
+  count bursts or repeats, because a replay delivers hours of messages at once;
+  a provisional member can use that only while the model is also unavailable. The
+  first connection after a start
   replays nothing, so messages posted while the service was stopped are judged
   only if a later reconnect still finds them in the room;
 - the reconnect trigger applies only after a reader failure: riverctl exiting or a node or transport error.
