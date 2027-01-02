@@ -61,9 +61,14 @@ pub enum AlarmKind {
     /// nobody (nothing is removed without its record).
     DecisionAuditWriteFailed,
     /// A severe first-pass decision (a warning or ban) stood because its
-    /// second opinion could not be obtained, even after one retry with a
-    /// larger output budget. The decision is recorded as unconfirmed.
+    /// second opinion could not be obtained, even after the retries. The
+    /// decision is recorded as unconfirmed.
     SecondOpinionUnconfirmed,
+    /// A newcomer's ban was decided on the first model's word alone, because the
+    /// second opinion could not be obtained. A human should check it: River has
+    /// no unban. Every one is written; the hook keeps its per-kind interval,
+    /// because anyone can make new identities.
+    UnconfirmedBan,
     /// An unconfirmed ban of a full member was reduced to a warning. Unlike
     /// every other kind, the hook runs for EVERY event ([`Alarms::raise_each`]);
     /// the hook only spools, and its consumer does the limiting and batching.
@@ -381,8 +386,8 @@ impl Alarms {
                 inner.last_written.insert(kind, now);
             }
             // `SecondOpinionUnconfirmed` is recorded and counted but never runs the
-            // hook: the human notification for the case that matters is the
-            // batched `FullMemberBanReduced`.
+            // hook: the human notifications for the cases that matter are
+            // `UnconfirmedBan` and the batched `FullMemberBanReduced`.
             let hook_due = inner.hook.is_some()
                 && kind != AlarmKind::SecondOpinionUnconfirmed
                 && (always_hook
@@ -684,6 +689,19 @@ pub fn full_member_ban_reduced(decision_id: &str) {
             AlarmKind::FullMemberBanReduced,
             &format!(
                 "{}: a severe decision on a full member could not be confirmed and was reduced to a warning: {decision_id}",
+                crate::room_policy::bot_name()
+            ),
+        )
+    })
+}
+
+/// The notice that a newcomer's ban has no second opinion behind it.
+pub fn unconfirmed_ban(member_id: &str, decision_id: &str) {
+    with_alarms(|alarms| {
+        alarms.record(
+            AlarmKind::UnconfirmedBan,
+            &format!(
+                "{}: a ban of newcomer {member_id} was decided by one model, because the second opinion failed. Please check it: decision {decision_id}. The alarm record lists any others.",
                 crate::room_policy::bot_name()
             ),
         )

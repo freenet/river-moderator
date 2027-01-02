@@ -276,9 +276,14 @@ is an error both models read. What is independent is
 a category loses that reason or reacquires a flat verdict.
 
 Every public action is re-decided by a second, stronger model, and that second
-decision is the one carried out. If it fails to answer, the first decision stands,
-recorded as unconfirmed, except that an unconfirmed ban of a full member becomes a
-warning and an unconfirmed second look at a reported message does nothing.
+decision is the one carried out. For a warning or a ban it is asked for again when
+it fails: up to twice, a few seconds apart, after a server error, a timeout or a
+broken connection, and once with more output room after an unusable answer. A 4xx
+or a refusal by the bot's own budget is not retried. If it still fails, the first
+decision stands, recorded as unconfirmed, except that an unconfirmed ban of a full
+member becomes a warning and an unconfirmed second look at a reported message does
+nothing. The operator is told of both kinds of unconfirmed ban: a newcomer's, which
+stands (`unconfirmed_ban`), and a full member's (`full_member_ban_reduced`).
 
 Low-severity nudges and warnings have a configurable grace period (60 seconds by
 default). If the Room Owner or a current deputy sends an authenticated reply to
