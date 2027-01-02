@@ -242,7 +242,10 @@ established_after_messages = 50
 # hands out invites, has blocked since. Off unless this section is set; the files
 # are only read. See "Invites from blocked addresses" in docs/THREAT_MODEL.md.
 # Install a binary that knows this section BEFORE adding it: an older binary
-# refuses unknown config keys and will not start.
+# refuses unknown config keys and will not start. And first install a gkapi that
+# does not count bans of members from already blocked addresses: an older one takes
+# the bans made here for new abuse and blocks ever more. This service's user must
+# be able to read the files.
 # [gkapi]
 # invite_blocklist_path = "/var/lib/gkapi/invite_blocklist.txt"
 # invite_members_path = "/var/lib/gkapi/invite_members.txt"

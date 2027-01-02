@@ -2706,7 +2706,8 @@ impl ModerationState {
         now: DateTime<Utc>,
     ) -> Result<()> {
         let record = |key: &str| format!("{room_owner}:member:{key}");
-        let new: Vec<String> = {
+        let began = format!("{room_owner}:began");
+        let (began_before, new) = {
             let read = self.database.begin_read()?;
             let table = read.open_table(INVITE_SIGHTINGS)?;
             let mut new = Vec::new();
@@ -2715,18 +2716,20 @@ impl ModerationState {
                     new.push(key);
                 }
             }
-            new
+            (table.get(began.as_str())?.is_some(), new)
         };
-        if new.is_empty() {
+        if began_before && new.is_empty() {
             return Ok(());
         }
         let write = self.database.begin_write()?;
         {
             let mut table = write.open_table(INVITE_SIGHTINGS)?;
-            let began = table
-                .insert(format!("{room_owner}:began").as_str(), 1)?
-                .is_some();
-            let at = if began { now.timestamp_millis() } else { 0 };
+            table.insert(began.as_str(), 1)?;
+            let at = if began_before {
+                now.timestamp_millis()
+            } else {
+                0
+            };
             for key in new {
                 table.insert(key.as_str(), at)?;
             }

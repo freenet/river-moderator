@@ -1461,22 +1461,21 @@ mod tests {
         };
         assert_eq!(load("").unwrap().gkapi, None);
         let paths = "[gkapi]\ninvite_blocklist_path = \"/a\"\ninvite_members_path = \"/b\"\n";
-        let gkapi = load(paths).unwrap().gkapi.unwrap();
+        let config = load(paths).unwrap();
+        config.validate().unwrap();
+        let gkapi = config.gkapi.unwrap();
         assert_eq!(
             (gkapi.max_bans_per_hour, &gkapi.vpn_ranges_path),
             (10, &None)
         );
-        gkapi.validate().unwrap();
         for bad in [
             paths.replace("/a", "a"),
             paths.replace("/b", "b"),
             format!("{paths}vpn_ranges_path = \"c\""),
             format!("{paths}max_bans_per_hour = 0"),
         ] {
-            assert!(
-                load(&bad).unwrap().gkapi.unwrap().validate().is_err(),
-                "{bad}"
-            );
+            let error = load(&bad).unwrap().validate().unwrap_err();
+            assert!(error.to_string().contains("gkapi"), "{bad}: {error}");
         }
         assert!(load("[gkapi]\ninvite_members_path = \"/b\"").is_err());
     }

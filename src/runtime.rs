@@ -10357,11 +10357,14 @@ fn is_room_event_rendering(message: &VerifiedMessage) -> bool {
             .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// What riverctl shows for the event River writes when someone joins.
+const JOIN_NOTICE: &str = "joined the room";
+
 pub(crate) fn is_routine_join_notice(message: &VerifiedMessage) -> bool {
     !message.edited
         && message.reply_to_message_id.is_none()
         && message.reply_to_author_id.is_none()
-        && message.content == "joined the room"
+        && message.content == JOIN_NOTICE
 }
 
 pub(crate) fn is_spam_report(message: &VerifiedMessage) -> bool {

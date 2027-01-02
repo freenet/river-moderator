@@ -36,6 +36,7 @@ impl Room {
             members,
             rig,
         };
+        room.live(&[]);
         room.list(present).await;
         room.sweep().await;
         assert!(room.banned().is_empty());
@@ -73,6 +74,28 @@ impl Room {
         };
         self.rig.state.record_message(message, 200, 4096).unwrap();
         self.members.observe(OWNER, id, Some(&key), at).unwrap();
+    }
+
+    /// What the room itself holds, whatever the bot has recorded.
+    fn live(&self, messages: &[(&str, &str)]) {
+        let json: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .map(|(n, (id, content))| {
+                serde_json::json!({
+                    "message_id": format!("live-{n}"),
+                    "author": id,
+                    "author_verifying_key": format!("KEY{id}"),
+                    "content": content,
+                })
+            })
+            .collect();
+        let json = serde_json::to_vec(&json).unwrap();
+        std::fs::write(self.rig.control.join("list.json"), json).unwrap();
+    }
+
+    fn restart(&mut self) {
+        self.sweeper = InviteSweeper::new(self.rig.config.gkapi.as_ref().unwrap());
     }
 
     async fn try_sweep(&mut self) -> Result<()> {
@@ -156,22 +179,77 @@ async fn a_blocked_address_removes_whoever_it_invited_lately() {
 
 #[tokio::test]
 async fn a_blocked_range_removes_only_fresh_members_who_said_nothing() {
-    let ids = ["SILENT", "NOTICE", "SPOKE", "FORGOTTEN", "OLDER"];
+    let ids = ["SILENT", "NOTICE", "SPOKE", "UNHEARD", "OLDER"];
     let mut room = Room::with(&ids).await;
-    for id in ["SILENT", "NOTICE", "SPOKE", "FORGOTTEN"] {
+    // So that the spacing between bans spares nobody here.
+    room.rig.config.policy.ban_global_interval_seconds = 0;
+    room.rig.config.policy.bans_per_hour = 10;
+    for id in ["SILENT", "NOTICE", "SPOKE", "UNHEARD"] {
         room.invite(id, "203.0.113.7", Duration::minutes(110));
     }
     room.invite("OLDER", "203.0.113.7", Duration::minutes(130));
     room.post("NOTICE", "joined the room", Duration::minutes(100));
     room.post("SPOKE", "joined the room", Duration::minutes(100));
     room.post("SPOKE", "hello all", MINUTE);
-    // Was heard from, but the message has left the short room history.
+    // A spam report on the join notice observes its author again.
     room.members
-        .observe(OWNER, "FORGOTTEN", Some("KEYFORGOTTEN"), Utc::now())
+        .observe(OWNER, "NOTICE", Some("KEYNOTICE"), Utc::now())
         .unwrap();
+    // Posted while the bot was down, or too much for it to record.
+    room.live(&[
+        ("NOTICE", "joined the room"),
+        ("UNHEARD", "joined the room"),
+        ("UNHEARD", "hello all"),
+    ]);
     room.block("203.0.113.0/24\n");
     room.sweep().await;
     assert_eq!(room.banned(), ["NOTICE", "SILENT"]);
+}
+
+#[tokio::test]
+async fn nobody_is_called_silent_when_the_room_cannot_be_read() {
+    let mut room = Room::with(&["SILENT"]).await;
+    room.invite("SILENT", "203.0.113.7", MINUTE);
+    room.block("203.0.113.0/24\n");
+    std::fs::write(room.rig.control.join("list_fail"), "").unwrap();
+    room.sweep().await;
+    assert!(room.banned().is_empty());
+    assert_eq!(room.audited()[0].outcome, AuditOutcome::Failed);
+}
+
+/// The ranges of a VPN change during a block. Who was invited while their address
+/// was not among them did nothing wrong.
+#[tokio::test]
+async fn a_vpn_is_known_by_the_ranges_on_disk() {
+    let mut room = Room::with(&["SILENT"]).await;
+    let ranges = room.rig.control.join("ranges");
+    std::fs::write(&ranges, "examplevpn 192.0.2.0/24\n").unwrap();
+    room.invite("SILENT", "203.0.113.7", MINUTE);
+    room.block("vpn:examplevpn\n");
+    room.sweep().await;
+    assert!(room.banned().is_empty(), "no ranges configured");
+
+    room.rig.config.gkapi.as_mut().unwrap().vpn_ranges_path = Some(ranges.clone());
+    room.restart();
+    room.sweep().await;
+    assert!(room.banned().is_empty(), "another range");
+
+    room.invite("TALKER", "203.0.113.9", Duration::seconds(-1));
+    room.list(&["SILENT", "TALKER"]).await;
+    room.post("TALKER", "hello all", Duration::zero());
+    std::fs::write(
+        &ranges,
+        "examplevpn 192.0.2.0/24\nexamplevpn 203.0.113.0/24\n",
+    )
+    .unwrap();
+    room.sweep().await;
+    assert_eq!(room.banned(), ["SILENT"]);
+
+    room.invite("NEXT", "203.0.113.7", MINUTE);
+    room.list(&["NEXT"]).await;
+    std::fs::remove_file(&ranges).unwrap();
+    room.sweep().await;
+    assert_eq!(room.banned(), ["SILENT"], "nobody while it cannot be read");
 }
 
 #[tokio::test]
@@ -202,7 +280,7 @@ async fn a_restart_does_not_change_who_joined_when() {
     room.invite("HOARDER", "203.0.113.7", Duration::days(20));
     room.block("203.0.113.0/24\n");
     room.sweep().await;
-    room.sweeper = InviteSweeper::new(room.rig.config.gkapi.as_ref().unwrap());
+    room.restart();
     room.list(&["PRESENT", "HOARDER"]).await;
     room.sweep().await;
     assert_eq!(room.banned(), ["HOARDER"]);
@@ -215,7 +293,7 @@ async fn joining_during_an_outage_is_not_joining_after_the_block() {
     room.invite("MEANWHILE", "203.0.113.7", Duration::days(20));
     room.block("203.0.113.0/24\n");
     room.list(&["OTHER", "MEANWHILE"]).await;
-    room.sweeper = InviteSweeper::new(room.rig.config.gkapi.as_ref().unwrap());
+    room.restart();
     // The shared roster fills up only after the first sweep.
     let full = std::mem::take(&mut *room.rig.roster.write().await);
     room.sweep().await;
@@ -314,7 +392,7 @@ async fn no_more_than_the_hourly_limit_are_removed() {
     room.block("203.0.0.0/16\n");
     room.list(&ids).await;
     for _ in 0..3 {
-        room.sweeper = InviteSweeper::new(room.rig.config.gkapi.as_ref().unwrap());
+        room.restart();
         room.sweep().await;
         assert_eq!(room.banned().len(), 3);
     }
@@ -322,7 +400,7 @@ async fn no_more_than_the_hourly_limit_are_removed() {
     // Correcting the list ends it.
     room.block("");
     room.rig.config.gkapi.as_mut().unwrap().max_bans_per_hour = 10;
-    room.sweeper = InviteSweeper::new(room.rig.config.gkapi.as_ref().unwrap());
+    room.restart();
     room.sweep().await;
     assert_eq!(room.banned().len(), 3);
 }
@@ -340,6 +418,75 @@ async fn silent_arrivals_use_the_newcomer_ban_limits() {
     room.block("203.0.113.7\n");
     room.sweep().await;
     assert_eq!(room.banned().len(), 3);
+}
+
+/// A silent member counts as new for a day after they were seen to join. After
+/// that, and if that is not known, the limits for established members apply, whose
+/// spacing is waited for without a false alarm.
+#[tokio::test]
+async fn silent_members_of_a_day_or_more_use_the_strict_ban_limits() {
+    for (age, removed) in [(None, 1), (Some(25), 1), (Some(23), 2)] {
+        let mut room = Room::with(&["OTHER"]).await;
+        let joined = age.map_or(0, |hours| {
+            (Utc::now() - Duration::hours(hours)).timestamp_millis()
+        });
+        let keys = ["KEYONE".to_owned(), "KEYTWO".to_owned()];
+        let joined = DateTime::from_timestamp_millis(joined).unwrap();
+        room.rig
+            .state
+            .note_listed_members(OWNER, keys.iter(), joined)
+            .unwrap();
+        for id in ["ONE", "TWO"] {
+            room.invite(id, "203.0.113.7", Duration::hours(47));
+        }
+        room.list(&["ONE", "TWO"]).await;
+        room.block("203.0.113.7\n");
+        let before = alarm_count(crate::alarm::AlarmKind::BanBudgetExhausted);
+        room.sweep().await;
+        room.sweep().await;
+        assert_eq!(room.banned().len(), removed, "{age:?}");
+        assert!(room
+            .audited()
+            .iter()
+            .all(|record| record.outcome != AuditOutcome::RateLimited));
+        let after = alarm_count(crate::alarm::AlarmKind::BanBudgetExhausted);
+        assert_eq!(after, before);
+    }
+}
+
+#[tokio::test]
+async fn the_ordinary_ban_limits_apply_as_well() {
+    let mut room = Room::with(&["OTHER"]).await;
+    room.rig.config.policy.provisional_bans_per_hour = 2;
+    for id in ["ONE", "TWO", "THREE"] {
+        room.invite(id, "203.0.113.7", MINUTE);
+    }
+    room.list(&["ONE", "TWO", "THREE"]).await;
+    room.block("203.0.113.7\n");
+    room.sweep().await;
+    assert_eq!(room.banned().len(), 2);
+    assert_eq!(
+        room.audited().last().unwrap().outcome,
+        AuditOutcome::RateLimited
+    );
+}
+
+#[tokio::test]
+async fn a_file_that_stays_unreadable_raises_an_alarm() {
+    let mut room = Room::with(&["OTHER"]).await;
+    let count = || alarm_count(crate::alarm::AlarmKind::InviteListsUnreadable);
+    let before = count();
+    let path = room.rig.control.join("invites");
+    std::fs::remove_file(&path).unwrap();
+    room.sweep().await;
+    assert_eq!(count(), before, "it may be being saved");
+    let since = room.sweeper.unreadable_since.as_mut().unwrap();
+    *since -= MINUTE;
+    room.sweep().await;
+    assert!(count() > before);
+    std::fs::write(&path, "").unwrap();
+    room.sweep().await;
+    assert_eq!(room.sweeper.unreadable_since, None);
 }
 
 #[tokio::test]
@@ -367,6 +514,9 @@ async fn a_failed_ban_is_recorded_and_not_repeated_at_once() {
     std::fs::write(room.rig.control.join("ban_has_descendants"), "").unwrap();
     room.sweep().await;
     room.sweep().await;
+    // A restart forgets the attempt, but not that the ban was refused.
+    room.restart();
+    room.sweep().await;
     assert_eq!(room.banned(), ["NEAR"], "one attempt");
     assert_eq!(room.audited().last().unwrap().outcome, AuditOutcome::Failed);
 }
@@ -384,11 +534,22 @@ async fn outside_enforce_mode_it_only_says_what_it_would_do() {
     assert_eq!(outcomes, [AuditOutcome::ShadowOnly]);
 }
 
+#[tokio::test]
+async fn the_first_to_join_an_empty_room_is_a_new_arrival() {
+    let mut room = Room::with(&[]).await;
+    room.invite("HOARDER", "203.0.113.7", Duration::days(20));
+    room.block("203.0.113.0/24\n");
+    room.sweep().await;
+    room.list(&["HOARDER"]).await;
+    room.sweep().await;
+    assert_eq!(room.banned(), ["HOARDER"]);
+}
+
 /// Without the members' first listing nobody can be told from a new arrival.
 #[tokio::test]
 async fn it_waits_for_a_first_full_reading_of_the_room() {
     let mut room = Room::with(&[]).await;
-    room.sweeper = InviteSweeper::new(room.rig.config.gkapi.as_ref().unwrap());
+    room.restart();
     room.invite("PRESENT", "203.0.113.7", Duration::days(20));
     room.block("203.0.113.0/24\n");
     std::fs::remove_file(room.rig.control.join("members.json")).unwrap();

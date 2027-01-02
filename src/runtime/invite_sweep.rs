@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     alarm::AlarmKind,
-    invite_block::{Finding, InviteLists},
+    invite_block::{Finding, Ground, InviteLists},
     membership::MemberTenure,
 };
 
@@ -75,7 +75,7 @@ pub(super) struct InviteSweeper {
     caught_up: bool,
     /// Members by full key who were dealt with, and until when.
     settled: std::collections::HashMap<String, DateTime<Utc>>,
-    unreadable_since: Option<DateTime<Utc>>,
+    pub(super) unreadable_since: Option<DateTime<Utc>>,
 }
 
 /// A listed member who is to be removed.
@@ -183,7 +183,9 @@ impl InviteSweeper {
                 _ => REPORT_AGAIN_AFTER,
             };
             self.settled.insert(target.key.clone(), Utc::now() + pause);
-            ban(config, state, audit, &target).await?;
+            if let Some(retry_at) = ban(config, state, audit, &target).await? {
+                self.settled.insert(target.key, retry_at);
+            }
         }
         Ok(())
     }
@@ -253,7 +255,7 @@ impl InviteSweeper {
                 .map_or(listed, |tenure| listed.min(tenure.first_observed_at))
         });
         let finding = self.lists.judge(member_id, joined_at, blocked_at, now, || {
-            has_been_silent(state, room_owner, member_id, tenure.as_ref()).unwrap_or_else(|error| {
+            has_been_silent(state, room_owner, member_id).unwrap_or_else(|error| {
                 tracing::error!(
                     error = %format!("{error:#}"),
                     "could not read what a member has posted; not removing them"
@@ -287,7 +289,7 @@ impl InviteSweeper {
             std::time::Duration::from_secs(3600),
             true,
             &format!(
-                "{recent} members invited from blocked addresses were banned within an hour, which is the limit; more are waiting. If the blocklist is wrong, correct it now"
+                "{recent} members invited from blocked addresses were banned within an hour, which is the limit. The others have to wait, and may by then fall outside the 2 or 48 hours within which they can be removed. If the blocklist is wrong, correct it now"
             ),
         );
         Ok(true)
@@ -298,31 +300,37 @@ fn listed_keys(roster: &RoomRoster) -> impl Iterator<Item = &String> {
     roster.verifying_keys.values()
 }
 
-/// Whether the member is known to have posted nothing but the notice that River
-/// writes when they join. The room history is short: an observed message that is
-/// no longer in it counts as something said.
-fn has_been_silent(
-    state: &ModerationState,
-    room_owner: &str,
-    member_id: &str,
-    tenure: Option<&MemberTenure>,
-) -> Result<bool> {
-    let history = state.room_history(room_owner)?;
-    let (notices, said): (Vec<_>, Vec<_>) = history
+/// Whether the bot has recorded nothing by the member but the notice that River
+/// writes when they join. It misses what was posted while it was down, or was too
+/// long to record, so `has_spoken_live` is asked as well before a ban.
+fn has_been_silent(state: &ModerationState, room_owner: &str, member_id: &str) -> Result<bool> {
+    Ok(state
+        .room_history(room_owner)?
         .iter()
         .filter(|message| message.author_id == member_id)
-        .partition(|message| is_routine_join_notice(message));
-    let observed = tenure.map_or(0, |tenure| tenure.observation_count);
-    Ok(said.is_empty() && observed <= notices.len() as u64)
+        .all(is_routine_join_notice))
 }
 
-/// Ban the member, and record in the ban audit what came of it.
+/// Whether the room itself holds anything by the member but their join notice.
+async fn has_spoken_live(config: &Config, room_owner: &str, target: &Target) -> Result<bool> {
+    let messages = crate::river_action::list_room_messages_live(&config.river, room_owner).await?;
+    Ok(messages
+        .iter()
+        .filter(|message| {
+            message.author == target.member_id
+                || message.author_verifying_key.as_ref() == Some(&target.key)
+        })
+        .any(|message| message.content != JOIN_NOTICE))
+}
+
+/// Ban the member, and record in the ban audit what came of it. Returns when to try
+/// again, if that is known.
 async fn ban(
     config: &Config,
     state: &ModerationState,
     audit: &AuditLog,
     target: &Target,
-) -> Result<()> {
+) -> Result<Option<DateTime<Utc>>> {
     let room_owner = &config.room.owner_verifying_key;
     let member_id = target.member_id.as_str();
     let reason = target.finding.reason();
@@ -334,17 +342,26 @@ async fn ban(
             &record,
             config.audit.max_context_messages,
             config.audit.max_message_bytes,
-        )
+        )?;
+        Ok(None)
     };
     if config.service.mode != Mode::Enforce {
         tracing::warn!(member_id, reason, "would ban this member (not enforcing)");
         return record(AuditOutcome::ShadowOnly, None);
     }
     if ban_cooldown_active(state, room_owner, &target.key) {
-        return Ok(());
+        return Ok(None);
     }
     // Before the claim, as in `attempt_severe_ban`.
-    if let Err(error) = crate::river_action::ban_preflight(&config.river, room_owner).await {
+    let mut ready = crate::river_action::ban_preflight(&config.river, room_owner).await;
+    if ready.is_ok() && target.finding.ground == Ground::SilentFromRange {
+        match has_spoken_live(config, room_owner, target).await {
+            Ok(false) => {}
+            Ok(true) => return Ok(None),
+            Err(error) => ready = Err(error),
+        }
+    }
+    if let Err(error) = ready {
         tracing::error!(
             member_id,
             error = %format!("{error:#}"),
@@ -363,8 +380,9 @@ async fn ban(
     match claim {
         BanClaim::Claimed => {}
         // Another path is banning them.
-        BanClaim::AlreadyPending => return Ok(()),
-        BanClaim::RateLimited | BanClaim::Spaced { .. } => {
+        BanClaim::AlreadyPending => return Ok(None),
+        BanClaim::Spaced { retry_at } => return Ok(Some(retry_at)),
+        BanClaim::RateLimited => {
             crate::alarm::raise(
                 AlarmKind::BanBudgetExhausted,
                 &format!("a ban of member {member_id}, invited from a blocked address, was refused by a ban limit; it is tried again"),

@@ -133,7 +133,7 @@ fn address_net(ip: IpAddr) -> IpNet {
 }
 
 /// Parse an address or a CIDR range as gkapi does. Host bits are dropped. An IPv6
-/// range inside a /64 stands for the /64, because invites are recorded that way.
+/// range inside a /64 matches no invite, here as there.
 fn parse_net(text: &str) -> Option<IpNet> {
     if let Ok(ip) = text.parse() {
         return Some(address_net(ip));
@@ -142,9 +142,6 @@ fn parse_net(text: &str) -> Option<IpNet> {
     if let (IpAddr::V4(v4), IpNet::V6(_), 96..) = (net.addr().to_canonical(), net, net.prefix_len())
     {
         return Some(Ipv4Net::new(v4, net.prefix_len() - 96).ok()?.trunc().into());
-    }
-    if matches!(net, IpNet::V6(_)) && net.prefix_len() > 64 {
-        return Some(address_net(net.addr()));
     }
     Some(net.trunc())
 }
@@ -336,11 +333,16 @@ impl InviteLists {
         );
     }
 
-    /// The entries in force, by the names `judge` looks up.
+    /// The entries in force, by the names `judge` looks up. A VPN without known
+    /// ranges is left out: it starts to count when its ranges are known.
     pub fn in_force(&self, now: DateTime<Utc>) -> Vec<String> {
         self.entries
             .iter()
             .filter(|entry| entry.in_force(now))
+            .filter(|entry| match &entry.target {
+                Target::Net(_) => true,
+                Target::Vpn(name) => self.vpns.contains_key(name),
+            })
             .map(|entry| entry.target.to_string())
             .collect()
     }
@@ -365,9 +367,15 @@ impl InviteLists {
             .filter(|entry| entry.in_force(now))
             .filter_map(|entry| {
                 let name = entry.target.to_string();
-                let after_block = joined_at
-                    .zip(blocked_at.get(&name))
-                    .is_some_and(|(joined, blocked)| joined > *blocked);
+                // gkapi gives no invites to a blocked address. A later invite shows
+                // that this one was not blocked then: the ranges of a VPN change,
+                // and a block can end and come back while nobody looks.
+                let after_block =
+                    joined_at
+                        .zip(blocked_at.get(&name))
+                        .is_some_and(|(joined, blocked)| {
+                            joined > *blocked && invite.at.is_none_or(|at| at <= *blocked)
+                        });
                 let ground = if after_block {
                     Ground::JoinedAfterBlock
                 } else if entry.is_one_address() && invited_within(ADDRESS_WINDOW) {
@@ -443,11 +451,7 @@ mod tests {
             Some(Ground::InvitedFromAddress)
         );
         // gkapi records an IPv6 invite by its /64, however the entry is written.
-        for list in [
-            "2001:db8:1:2::9",
-            "2001:db8:1:2::9/128",
-            "2001:db8:1:2::/64",
-        ] {
+        for list in ["2001:db8:1:2::9", "2001:db8:1:2::/64"] {
             assert_eq!(
                 present(list, "2001:db8:1:2::", near),
                 Some(Ground::InvitedFromAddress),
@@ -455,6 +459,8 @@ mod tests {
             );
             assert_eq!(present(list, "2001:db8:1:3::", near), None, "{list}");
         }
+        // gkapi still gives invites to the /64 then.
+        assert_eq!(present("2001:db8:1:2::9/128", "2001:db8:1:2::", near), None);
     }
 
     #[test]
@@ -480,6 +486,9 @@ mod tests {
         let near = Duration::minutes(1);
         assert_eq!(present("vpn:examplevpn", "192.0.2.200", near), None);
         assert_eq!(present("vpn:othervpn", "192.0.2.7", near), None);
+        assert!(lists("vpn:othervpn", "192.0.2.7", near)
+            .in_force(now())
+            .is_empty());
     }
 
     #[test]
@@ -501,6 +510,17 @@ mod tests {
             // Seen in the same pass as the block: who came first is not known.
             assert_eq!(judge(Some(blocked)), None);
             assert_eq!(judge(None), None);
+        }
+        // Invited after the block was first seen: the address was not blocked then.
+        for (list, name, address) in [
+            ("203.0.113.0/24", "203.0.113.0/24", "203.0.113.7"),
+            ("vpn:examplevpn", "vpn:examplevpn", "192.0.2.7"),
+        ] {
+            let lists = lists(list, address, Duration::minutes(59));
+            let blocked_at = HashMap::from([(name.to_owned(), blocked)]);
+            let joined = Some(now() - Duration::minutes(58));
+            let found = lists.judge("M", joined, &blocked_at, now(), || false);
+            assert_eq!(found, None, "{list}");
         }
         // An old line without a time still says where the invite went.
         let mut lists = lists("203.0.113.7", "203.0.113.7", old);
@@ -534,6 +554,19 @@ mod tests {
             assert!(lists(list, "203.0.113.7", near).in_force(now()).is_empty());
         }
         assert_eq!(present("::/0", "2001:db8::", near), None);
+        // The widest that count, in the blocklist and among the ranges of a VPN.
+        for (net, address, counts) in [
+            ("203.0.0.0/16", "203.0.113.7", true),
+            ("203.0.0.0/15", "203.0.113.7", false),
+            ("2001:db8::/32", "2001:db8::", true),
+            ("2001:db8::/31", "2001:db8::", false),
+        ] {
+            assert_eq!(present(net, address, near).is_some(), counts, "{net}");
+            let mut lists = lists("vpn:wide", address, near);
+            lists.vpns = parse_vpn_ranges(&format!("wide {net}\n"));
+            let found = lists.judge("M", None, &HashMap::new(), now(), || true);
+            assert_eq!(found.is_some(), counts, "vpn {net}");
+        }
         // A bad line does not take the others with it.
         let list = "nonsense\n203.0.113.7 until=2027-01-01T18:00:01-06:00\n";
         assert!(present(list, "203.0.113.7", near).is_some());
