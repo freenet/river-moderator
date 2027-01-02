@@ -401,7 +401,11 @@ impl Alarms {
             // `SecondOpinionUnconfirmed` is recorded and counted but never runs the
             // hook: the human notifications for the cases that matter are
             // `UnconfirmedBan` and the batched `FullMemberBanReduced`.
-            let hook_due = inner.hook.is_some()
+            // Only a written alarm runs the hook, so only a written one may use up
+            // its turn: otherwise the two limiters can drift out of step and
+            // the hook never runs again while the alarms keep coming.
+            let hook_due = due
+                && inner.hook.is_some()
                 && kind != AlarmKind::SecondOpinionUnconfirmed
                 && (always_hook
                     || inner
@@ -952,6 +956,75 @@ mod tests {
         alarms.join_hooks();
         let text = std::fs::read_to_string(&out).unwrap();
         assert_eq!(text.matches("model_call_failing").count(), 2, "{text}");
+    }
+
+    /// Move the limiter's clock forward by making every recorded time older.
+    fn advance(alarms: &Alarms, by: Duration) {
+        let mut inner = alarms.inner.lock().unwrap();
+        let Inner {
+            last_written,
+            last_hooked,
+            ..
+        } = &mut *inner;
+        for last in last_written.values_mut().chain(last_hooked.values_mut()) {
+            *last = last.checked_sub(by).unwrap();
+        }
+    }
+
+    /// Failures that keep coming during the second outage must not use up the
+    /// hook's turn while the record is still rate limited, or the operator is
+    /// never told.
+    #[cfg(unix)]
+    #[test]
+    fn steady_failures_in_a_second_outage_reach_the_hook_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let alarms = Alarms::new();
+        alarms.configure(Duration::from_secs(300), None);
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$1|$2\" >> {}", out.display()),
+        )));
+        alarms.model_call_failed("first outage");
+        alarms.model_call_succeeded();
+        advance(&alarms, Duration::from_secs(100));
+        alarms.model_call_failed("second outage");
+        // A failure a minute for twice the interval.
+        for _ in 0..10 {
+            advance(&alarms, Duration::from_secs(60));
+            alarms.model_call_failed("second outage");
+        }
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            text.matches("model_call_failing|second outage").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    /// The same for a kind that is both recorded and raised.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_between_raises_does_not_silence_the_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.txt");
+        let alarms = Alarms::new();
+        alarms.configure(Duration::from_secs(300), None);
+        alarms.set_hook(Some(script(
+            dir.path(),
+            &format!("echo \"$1|$2\" >> {}", out.display()),
+        )));
+        alarms.raise(AlarmKind::DroppedEvent, "first");
+        advance(&alarms, Duration::from_secs(100));
+        alarms.record(AlarmKind::DroppedEvent, "recorded");
+        for _ in 0..5 {
+            advance(&alarms, Duration::from_secs(60));
+            alarms.raise(AlarmKind::DroppedEvent, "later");
+        }
+        alarms.join_hooks();
+        let text = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(text.matches("dropped_event|later").count(), 1, "{text}");
     }
 
     /// An outage of model calls is told once, not once per failed call; the
