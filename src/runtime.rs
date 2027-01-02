@@ -3650,7 +3650,7 @@ fn alarm_once(
     ttl: Option<Duration>,
 ) {
     let now = Utc::now().timestamp().max(1) as u64;
-    let due = match state.inviter_alerted_count(room_owner, condition) {
+    let due = match state.alarm_mark(room_owner, condition) {
         Ok(0) => true,
         Ok(last) => {
             ttl.is_some_and(|ttl| now.saturating_sub(last) >= ttl.num_seconds().max(0) as u64)
@@ -3668,7 +3668,7 @@ fn alarm_once(
     // condition of the same kind within the hook interval be marked told
     // without ever reaching the hook.
     crate::alarm::raise_each(kind, detail);
-    if let Err(error) = state.set_inviter_alerted_count(room_owner, condition, now) {
+    if let Err(error) = state.set_alarm_mark(room_owner, condition, now) {
         tracing::error!(error = %format!("{error:#}"), "could not record that an alarm was raised");
     }
 }
@@ -4047,7 +4047,7 @@ fn cooldown_condition(marker: &str) -> String {
 /// Is this member (full key when known, else short id) inside its ban cooldown?
 fn ban_cooldown_active(state: &ModerationState, room_owner: &str, marker: &str) -> bool {
     let now = Utc::now().timestamp().max(1) as u64;
-    match state.inviter_alerted_count(room_owner, &cooldown_condition(marker)) {
+    match state.alarm_mark(room_owner, &cooldown_condition(marker)) {
         Ok(0) => false,
         Ok(last) => now.saturating_sub(last) < BAN_REFUSAL_COOLDOWN.num_seconds() as u64,
         Err(error) => {
@@ -4062,7 +4062,7 @@ fn ban_cooldown_active(state: &ModerationState, room_owner: &str, marker: &str) 
 /// per day.
 fn note_ban_refused(state: &ModerationState, pending: &PendingBan, error: &anyhow::Error) {
     let now = Utc::now().timestamp().max(1) as u64;
-    if let Err(write) = state.set_inviter_alerted_count(
+    if let Err(write) = state.set_alarm_mark(
         &pending.room_owner,
         &cooldown_condition(pending.marker_id()),
         now,
@@ -7046,9 +7046,7 @@ fn record_roster_nicknames(
         } else if members.snapshot_roster(room_owner, pairs)? {
             // Resolved: should the registry ever be rebuilt and land here
             // again, that is told afresh.
-            if let Err(error) =
-                state.set_inviter_alerted_count(room_owner, "roster-snapshot-empty", 0)
-            {
+            if let Err(error) = state.set_alarm_mark(room_owner, "roster-snapshot-empty", 0) {
                 tracing::error!(error = %format!("{error:#}"), "could not clear the snapshot alarm record");
             }
             for label in members.bootstrapped_labels_without_pair(room_owner)? {
@@ -11337,9 +11335,7 @@ mod tests {
         record_roster_nicknames(&state, &members, "room", &roster).unwrap();
         assert!(members.is_snapshotted("room").unwrap());
         assert_eq!(
-            state
-                .inviter_alerted_count("room", "roster-snapshot-empty")
-                .unwrap(),
+            state.alarm_mark("room", "roster-snapshot-empty").unwrap(),
             0,
             "resolved, so a rebuilt registry is told again"
         );
@@ -15118,7 +15114,7 @@ esac
             let then = (Utc::now() - ago).timestamp() as u64;
             for marker in [member.to_string(), format!("KEY{member}")] {
                 rig.state
-                    .set_inviter_alerted_count(OWNER, &cooldown_key(&marker), then)
+                    .set_alarm_mark(OWNER, &cooldown_key(&marker), then)
                     .unwrap();
             }
         }
@@ -15226,7 +15222,7 @@ esac
             let a = severe_decision(&rig, "FULLAAAA");
             let alarm_of = |m: &str| {
                 rig.state
-                    .inviter_alerted_count(OWNER, &format!("ban-refused:KEY{m}"))
+                    .alarm_mark(OWNER, &format!("ban-refused:KEY{m}"))
                     .unwrap()
             };
             enforce_severe_ban(&rig.config, &rig.state, &audit, &a)
@@ -15238,7 +15234,7 @@ esac
             // further refusal must leave it untouched.
             let hour_ago = first - 3600;
             rig.state
-                .set_inviter_alerted_count(OWNER, "ban-refused:KEYFULLAAAA", hour_ago)
+                .set_alarm_mark(OWNER, "ban-refused:KEYFULLAAAA", hour_ago)
                 .unwrap();
             age_cooldown(&rig, "FULLAAAA", Duration::hours(2));
             enforce_severe_ban(&rig.config, &rig.state, &audit, &a)
@@ -15253,7 +15249,7 @@ esac
             // After the window it fires again.
             let old = first - 25 * 3600;
             rig.state
-                .set_inviter_alerted_count(OWNER, "ban-refused:KEYFULLAAAA", old)
+                .set_alarm_mark(OWNER, "ban-refused:KEYFULLAAAA", old)
                 .unwrap();
             age_cooldown(&rig, "FULLAAAA", Duration::hours(2));
             enforce_severe_ban(&rig.config, &rig.state, &audit, &a)
@@ -15352,7 +15348,7 @@ esac
             assert!(result.is_err());
             assert!(
                 rig.state
-                    .inviter_alerted_count(OWNER, "ban-refused:KEYFULLAAAA")
+                    .alarm_mark(OWNER, "ban-refused:KEYFULLAAAA")
                     .unwrap()
                     > 0
             );
@@ -16866,7 +16862,7 @@ esac
             // The inviter alert ignores cascade records (two children, threshold 2).
             let sponsor = crate::sponsor::Sponsor::new(None, None);
             sponsor
-                .alert_inviters(&rig.config, &rig.state, &RoomRoster::default())
+                .alert_inviters(&rig.config, &rig.state, &RoomRoster::default(), Utc::now())
                 .unwrap();
             assert_eq!(
                 alarm_count(crate::alarm::AlarmKind::InviterBansThreshold),
@@ -17652,7 +17648,7 @@ esac
             // A day later it is due again.
             let day_ago = (Utc::now() - Duration::hours(25)).timestamp() as u64;
             rig.state
-                .set_inviter_alerted_count(OWNER, "ambiguous:DUPLABEL", day_ago)
+                .set_alarm_mark(OWNER, "ambiguous:DUPLABEL", day_ago)
                 .unwrap();
             assert!(refuse_ambiguous_target(
                 &rig.state, OWNER, "DUPLABEL", &target

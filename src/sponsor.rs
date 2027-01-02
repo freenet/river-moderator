@@ -29,7 +29,7 @@ use crate::{
     config::{Config, SponsorConfig, SponsorMode},
     membership::MemberRegistry,
     river_action::RoomRoster,
-    state::{JudgmentRecord, ModerationState, SponsorClaim, SponsoredRecord},
+    state::{JudgmentRecord, ModerationState, SponsorClaim, SponsoredRecord, ToldBans},
 };
 
 fn short_hash(value: &str) -> String {
@@ -853,7 +853,7 @@ impl Sponsor {
             ),
         }
         let roster = fresh.as_ref().unwrap_or(roster_hint);
-        if let Err(error) = self.alert_inviters(config, state, roster) {
+        if let Err(error) = self.alert_inviters(config, state, roster, Utc::now()) {
             tracing::error!(error = %format!("{error:#}"), "inviter alert check failed");
         }
         if let Err(error) = state.prune_judgments_before(Utc::now() - Duration::days(30)) {
@@ -1215,16 +1215,17 @@ impl Sponsor {
     /// Alarm (never ban) when an inviter's banned invitees reach the threshold.
     /// Counts distinct invitees banned inside the window, never the sponsor
     /// identity (every member it sponsored has it as inviter, which is the
-    /// design, not a finding). Each time the count grows past the last alarm
-    /// it alarms again.
+    /// design, not a finding). It alarms again when one of the counted bans
+    /// has not been told yet, whatever the count was before.
     pub fn alert_inviters(
         &self,
         config: &Config,
         state: &ModerationState,
         roster: &RoomRoster,
+        now: DateTime<Utc>,
     ) -> Result<()> {
         let room_owner = &config.room.owner_verifying_key;
-        let since = Utc::now() - Duration::days(config.sponsor.inviter_alert_window_days as i64);
+        let since = now - Duration::days(config.sponsor.inviter_alert_window_days as i64);
         // Grouped by the inviter's KEY when the ban recorded one, else by label.
         type Group = (
             String,
@@ -1261,10 +1262,20 @@ impl Sponsor {
             }
         }
         for (group, (inviter, banned)) in by_inviter {
-            let count = banned.len() as u64;
-            if (count as usize) < config.sponsor.inviter_alert_threshold
-                || count <= state.inviter_alerted_count(room_owner, &group)?
-            {
+            let count = banned.len();
+            let stored = state.told_invitee_bans(room_owner, &group)?;
+            let current: ToldBans = banned
+                .iter()
+                .map(|(id, ban)| (id.clone(), ban.banned_at))
+                .collect();
+            // A member banned again while the ban that was told is still in the
+            // window is not news: their entry moves on to the later ban.
+            let mut told = current.clone();
+            told.retain(|id, _| stored.get(id).is_some_and(|at| *at >= since));
+            if count < config.sponsor.inviter_alert_threshold || told.len() == count {
+                if told != stored {
+                    state.set_told_invitee_bans(room_owner, &group, &told)?;
+                }
                 continue;
             }
             let inviter_key = if group == inviter {
@@ -1312,7 +1323,7 @@ impl Sponsor {
                 evidence: None,
                 detail: Some(&detail),
             })?;
-            state.set_inviter_alerted_count(room_owner, &group, count)?;
+            state.set_told_invitee_bans(room_owner, &group, &current)?;
         }
         Ok(())
     }
@@ -2146,13 +2157,17 @@ esac
     }
 
     fn seed_ban(rig: &Rig, id: &str, inviter: &str) {
+        seed_ban_at(rig, id, inviter, Utc::now());
+    }
+
+    fn seed_ban_at(rig: &Rig, id: &str, inviter: &str, banned_at: DateTime<Utc>) {
         rig.state
             .record_banned_key(&BannedKeyRecord {
                 room_owner: OWNER.into(),
                 member_id: id.into(),
                 verifying_key: Some(format!("KEY{id}")),
                 decision_id: format!("ban-{id}"),
-                banned_at: Utc::now(),
+                banned_at,
                 provisional: false,
                 invited_by: Some(inviter.into()),
                 invited_by_key: None,
@@ -2193,6 +2208,97 @@ esac
         rig.sweep().await;
         assert_eq!(alarm(&rig), 2);
         assert!(rig.calls("member ban").is_empty(), "an alert never bans");
+    }
+
+    /// The inviter alert alone, on a clock that the test moves: day 0 is now.
+    struct AlertClock {
+        rig: Rig,
+        start: DateTime<Utc>,
+    }
+
+    impl AlertClock {
+        fn new() -> Self {
+            Self {
+                rig: Rig::new(),
+                start: Utc::now(),
+            }
+        }
+
+        fn ban(&self, day: i64, ids: &[&str]) {
+            for id in ids {
+                seed_ban_at(&self.rig, id, "INVITER1", self.start + Duration::days(day));
+            }
+        }
+
+        /// Run the check on `day`; the number of alarms raised so far.
+        fn alarms_on(&self, day: i64) -> u64 {
+            self.rig
+                .sponsor
+                .alert_inviters(
+                    &self.rig.config,
+                    &self.rig.state,
+                    &RoomRoster::default(),
+                    self.start + Duration::days(day),
+                )
+                .unwrap();
+            crate::alarm::count(crate::alarm::AlarmKind::InviterBansThreshold)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_smaller_wave_after_an_expired_one_alarms_again() {
+        let clock = AlertClock::new();
+        clock.ban(0, &["OLD1", "OLD2", "OLD3", "OLD4", "OLD5"]);
+        assert_eq!(clock.alarms_on(0), 1);
+        assert_eq!(clock.alarms_on(31), 1, "bans that expire are not news");
+        clock.ban(32, &["NEW1"]);
+        assert_eq!(clock.alarms_on(32), 1, "below the threshold of two");
+        clock.ban(33, &["NEW2"]);
+        assert_eq!(clock.alarms_on(33), 2);
+        assert_eq!(clock.alarms_on(34), 2, "told once");
+    }
+
+    /// The same, when no check saw the window empty (the bot was not running).
+    #[tokio::test]
+    async fn a_smaller_wave_alarms_without_a_check_in_between() {
+        let clock = AlertClock::new();
+        clock.ban(0, &["OLD1", "OLD2", "OLD3", "OLD4", "OLD5"]);
+        assert_eq!(clock.alarms_on(0), 1);
+        clock.ban(40, &["NEW1", "NEW2"]);
+        assert_eq!(clock.alarms_on(40), 2);
+    }
+
+    /// One ban expires as another arrives: the count stands still, but the new
+    /// one has not been told.
+    #[tokio::test]
+    async fn a_new_ban_that_replaces_an_expired_one_alarms() {
+        let clock = AlertClock::new();
+        clock.ban(0, &["INV1A"]);
+        clock.ban(10, &["INV1B", "INV1C"]);
+        assert_eq!(clock.alarms_on(10), 1);
+        assert_eq!(clock.alarms_on(31), 1, "the two that remain were told");
+        clock.ban(41, &["INV1D"]);
+        assert_eq!(clock.alarms_on(41), 1, "alone in the window");
+        clock.ban(50, &["INV1E"]);
+        assert_eq!(clock.alarms_on(50), 2);
+        // INV1D expires on day 71, as INV1F is banned.
+        clock.ban(72, &["INV1F"]);
+        assert_eq!(clock.alarms_on(72), 3);
+    }
+
+    /// A told member banned again inside the window is not news, either at once
+    /// or when the ban that was told would have expired. Once their latest ban
+    /// has left the window, another one is.
+    #[tokio::test]
+    async fn a_member_banned_again_is_news_only_after_their_ban_expired() {
+        let clock = AlertClock::new();
+        clock.ban(0, &["INV1A", "INV1B"]);
+        assert_eq!(clock.alarms_on(0), 1);
+        clock.ban(20, &["INV1A", "INV1B"]);
+        assert_eq!(clock.alarms_on(20), 1);
+        assert_eq!(clock.alarms_on(35), 1);
+        clock.ban(60, &["INV1A", "INV1B"]);
+        assert_eq!(clock.alarms_on(60), 2);
     }
 
     #[tokio::test]
@@ -3053,7 +3159,7 @@ esac
         let mut roster = RoomRoster::default();
         roster.deputies.insert("DEP00001".into());
         rig.sponsor
-            .alert_inviters(&rig.config, &rig.state, &roster)
+            .alert_inviters(&rig.config, &rig.state, &roster, Utc::now())
             .unwrap();
         assert_eq!(
             crate::alarm::count(crate::alarm::AlarmKind::InviterBansThreshold),
@@ -3063,7 +3169,7 @@ esac
         seed_ban(&rig, "X-a", "ORDINARY");
         seed_ban(&rig, "X-b", "ORDINARY");
         rig.sponsor
-            .alert_inviters(&rig.config, &rig.state, &roster)
+            .alert_inviters(&rig.config, &rig.state, &roster, Utc::now())
             .unwrap();
         assert_eq!(
             crate::alarm::count(crate::alarm::AlarmKind::InviterBansThreshold),
