@@ -144,6 +144,12 @@ pub enum AlarmKind {
     /// A room-change pass (retraction, re-ban, sponsor sweep) failed, most
     /// likely on a panic. It is retried on the pass's backoff.
     RosterPassesStopped,
+    /// gkapi's invite files could not be read for a while. Nobody invited from a
+    /// blocked address is removed meanwhile.
+    InviteListsUnreadable,
+    /// The bans for invites from blocked addresses reached their hourly limit.
+    /// The rest wait. A wrong blocklist entry looks the same as an attack.
+    InviteBanCapReached,
     /// The roster task stopped, most likely on a panic. The service exits
     /// non-zero so it restarts with a fresh roster.
     RosterTaskStopped,

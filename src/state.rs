@@ -62,6 +62,10 @@ const STANDING_ALARMS: TableDefinition<&str, u64> = TableDefinition::new("standi
 /// The full key that signed a message, kept whenever River reports it (the
 /// mention-spans table only holds it for messages with spans).
 const AUTHOR_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("message_author_keys_v1");
+/// When the bot first listed each member, `{room}:member:{key}`, and first saw each
+/// invite block now in force, `{room}:entry:{entry}`, in Unix milliseconds. Zero
+/// for members who were there when this began, which `{room}:began` marks.
+const INVITE_SIGHTINGS: TableDefinition<&str, i64> = TableDefinition::new("invite_sightings_v1");
 const IMPERSONATION_WARNINGS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("impersonation_warnings_v1");
 
@@ -1016,6 +1020,7 @@ impl ModerationState {
         write.open_table(INVITER_ALERTS)?;
         write.open_table(STANDING_ALARMS)?;
         write.open_table(AUTHOR_KEYS)?;
+        write.open_table(INVITE_SIGHTINGS)?;
         write.commit()?;
         Ok(Self { database })
     }
@@ -2689,6 +2694,102 @@ impl ModerationState {
             }
         }
         Ok(records)
+    }
+
+    /// Remember when each member was first listed. The members of the first call
+    /// were there before. A member who leaves is not forgotten, because the room
+    /// drops quiet members and takes them back when they post.
+    pub fn note_listed_members<'a>(
+        &self,
+        room_owner: &str,
+        keys: impl Iterator<Item = &'a String>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let record = |key: &str| format!("{room_owner}:member:{key}");
+        let new: Vec<String> = {
+            let read = self.database.begin_read()?;
+            let table = read.open_table(INVITE_SIGHTINGS)?;
+            let mut new = Vec::new();
+            for key in keys.map(|key| record(key)) {
+                if table.get(key.as_str())?.is_none() {
+                    new.push(key);
+                }
+            }
+            new
+        };
+        if new.is_empty() {
+            return Ok(());
+        }
+        let write = self.database.begin_write()?;
+        {
+            let mut table = write.open_table(INVITE_SIGHTINGS)?;
+            let began = table
+                .insert(format!("{room_owner}:began").as_str(), 1)?
+                .is_some();
+            let at = if began { now.timestamp_millis() } else { 0 };
+            for key in new {
+                table.insert(key.as_str(), at)?;
+            }
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// When `note_listed_members` first saw this key join. `None` if it never did,
+    /// or if the member was there before.
+    pub fn joined_at(&self, room_owner: &str, key: &str) -> Result<Option<DateTime<Utc>>> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(INVITE_SIGHTINGS)?;
+        let at = table.get(format!("{room_owner}:member:{key}").as_str())?;
+        Ok(at
+            .map(|at| at.value())
+            .filter(|at| *at > 0)
+            .and_then(DateTime::from_timestamp_millis))
+    }
+
+    /// Remember when each invite block in force was first seen, and forget those
+    /// no longer in force. Returns the times.
+    pub fn note_invite_blocks(
+        &self,
+        room_owner: &str,
+        in_force: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<std::collections::HashMap<String, DateTime<Utc>>> {
+        let prefix = format!("{room_owner}:entry:");
+        let mut known = std::collections::HashMap::new();
+        {
+            let read = self.database.begin_read()?;
+            let table = read.open_table(INVITE_SIGHTINGS)?;
+            for row in table.range(prefix.as_str()..)? {
+                let (key, at) = row?;
+                let Some(entry) = key.value().strip_prefix(&prefix) else {
+                    break;
+                };
+                known.insert(entry.to_owned(), at.value());
+            }
+        }
+        let earlier = known.clone();
+        known.retain(|entry, _| in_force.contains(entry));
+        for entry in in_force {
+            known.entry(entry.clone()).or_insert(now.timestamp_millis());
+        }
+        if known != earlier {
+            let write = self.database.begin_write()?;
+            {
+                let mut table = write.open_table(INVITE_SIGHTINGS)?;
+                for entry in earlier.keys().filter(|entry| !known.contains_key(*entry)) {
+                    table.remove(format!("{prefix}{entry}").as_str())?;
+                }
+                for (entry, at) in &known {
+                    table.insert(format!("{prefix}{entry}").as_str(), *at)?;
+                }
+            }
+            write.commit()?;
+        }
+        Ok(known
+            .into_iter()
+            .filter_map(|(entry, at)| Some((entry, DateTime::from_timestamp_millis(at)?)))
+            .collect())
     }
 
     /// Remember what was judged of one message. A flag is never undone by a

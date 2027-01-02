@@ -213,6 +213,14 @@ have earned it, silently: it never posts to the room about it.
   `member list` emits `invited_by` (the riverctl release containing river#1149); before that it sees no
   inviters.
 
+## Invites from blocked addresses
+
+Off unless `[gkapi]` is configured. gkapi, the service that hands out invites, can
+refuse new invites to an address, but not take back those it gave out before. With
+this section the moderator reads gkapi's files and removes newcomers whose invite
+came from an address that is blocked now. See "Invites from blocked addresses" in
+`docs/THREAT_MODEL.md` for whom it removes and whom it spares.
+
 ## Same-name check
 
 Two members with the same nickname are only treated as impersonation when the later one provably took it after the earlier one held it. Names in `[room] generic_nicknames` (see `config.example.toml`) are exempt unless the earlier holder is a deputy or protected member. The key is rejected by older binaries, so deploy the binary before or with the config.

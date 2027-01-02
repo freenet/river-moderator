@@ -983,6 +983,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "ipnet",
  "redb",
  "regex",
  "reqwest",

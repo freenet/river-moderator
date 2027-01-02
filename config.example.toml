@@ -238,6 +238,17 @@ established_after_messages = 50
 # member_id must also be listed in [room] protected_member_ids, and the key
 # must be the sponsor member's own (checked at startup), never the owner key.
 
+# Remove members whose invite came from an address that gkapi, the service that
+# hands out invites, has blocked since. Off unless this section is set; the files
+# are only read. See "Invites from blocked addresses" in docs/THREAT_MODEL.md.
+# Install a binary that knows this section BEFORE adding it: an older binary
+# refuses unknown config keys and will not start.
+# [gkapi]
+# invite_blocklist_path = "/var/lib/gkapi/invite_blocklist.txt"
+# invite_members_path = "/var/lib/gkapi/invite_members.txt"
+# vpn_ranges_path = "/var/lib/gkapi/vpn_ranges.txt"   # without it, `vpn:<name>` entries ban nobody
+# max_bans_per_hour = 10            # for these bans alone; the ordinary ban limits apply as well
+
 # Prompt policy and bot name. Every key is optional; the defaults are a
 # general-purpose policy to START from: rewrite `topic_policy` for your room (the
 # default describes a software project's room and takes a stance on laws about

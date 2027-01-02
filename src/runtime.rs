@@ -1,3 +1,5 @@
+mod invite_sweep;
+
 use std::{sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
@@ -158,6 +160,16 @@ pub async fn run_moderator(config: Config) -> Result<()> {
         tokio::spawn(async move {
             timestamp_enforcement_loop(timestamp_config, timestamp_state, timestamp_roster).await
         });
+    }
+    if let Some(gkapi) = config.gkapi.clone() {
+        tokio::spawn(invite_sweep::invite_sweep_loop(
+            config.clone(),
+            gkapi,
+            state.clone(),
+            members.clone(),
+            roster.clone(),
+            audits.bans.clone(),
+        ));
     }
     // Room changes reach the roster from the reader through this channel, in
     // stream order, with a resync on every (re)connect. Unbounded so the
@@ -3498,7 +3510,8 @@ const NEW_ACCOUNT_HOURS: i64 = 24;
 /// no record, a record adopted when the registry was bootstrapped, or a read
 /// error all answer no: the ban then keeps the stricter limits. "First saw" is
 /// the first message recorded under the key, so a member who was silent until
-/// today counts as new however long ago they joined.
+/// today counts as new however long ago they joined. Without such a message it is
+/// when the invite sweep saw them join, if it did.
 fn is_new_account(state: &ModerationState, pending: &PendingBan, now: DateTime<Utc>) -> bool {
     let tenure = state.members().and_then(|members| {
         members.get(
@@ -3512,7 +3525,12 @@ fn is_new_account(state: &ModerationState, pending: &PendingBan, now: DateTime<U
             !tenure.bootstrapped_as_existing
                 && now - tenure.first_observed_at < Duration::hours(NEW_ACCOUNT_HOURS)
         }
-        Ok(None) => false,
+        Ok(None) => pending.verifying_key.as_deref().is_some_and(|key| {
+            matches!(
+                state.joined_at(&pending.room_owner, key),
+                Ok(Some(joined)) if now - joined < Duration::hours(NEW_ACCOUNT_HOURS)
+            )
+        }),
         Err(error) => {
             tracing::error!(
                 error = %format!("{error:#}"),
@@ -8746,12 +8764,35 @@ fn kept_name_decision(
         ),
         about_nickname: true,
     };
+    let decision_id = short_hash(&format!(
+        "kept-name:{}:{}:{}",
+        message.room_owner, message.author_id, message.message_id
+    ));
+    rule_decision(
+        config,
+        message,
+        context,
+        tenure,
+        decision_id,
+        "name-notice",
+        decision,
+    )
+}
+
+/// A ban decided by a fixed rule, `rule`, rather than by the model, in the form the
+/// ban audit stores.
+fn rule_decision(
+    config: &Config,
+    message: &VerifiedMessage,
+    context: &[VerifiedMessage],
+    tenure: &crate::membership::MemberTenure,
+    decision_id: String,
+    rule: &str,
+    decision: crate::verdict::Decision,
+) -> DecisionAuditRecord {
     DecisionAuditRecord {
         schema_version: DECISION_AUDIT_SCHEMA_VERSION,
-        decision_id: short_hash(&format!(
-            "kept-name:{}:{}:{}",
-            message.room_owner, message.author_id, message.message_id
-        )),
+        decision_id,
         recorded_at: Utc::now(),
         mode: config.service.mode,
         room_owner: message.room_owner.clone(),
@@ -8759,7 +8800,7 @@ fn kept_name_decision(
         context: context.to_vec(),
         temporal_signals: temporal_signals(message, &[]),
         tenure: tenure.clone(),
-        classifier_model: "name-notice".into(),
+        classifier_model: rule.into(),
         verifier_model: None,
         classifier: decision,
         verifier: None,
@@ -14735,6 +14776,8 @@ esac
             )
             .unwrap();
         }
+
+        mod invite_block;
 
         /// `(id, provisional, invited_by)` rows, as a riverctl that reports
         /// inviters lists them.
