@@ -468,13 +468,18 @@ known to have reached the room: the record holds the ID riverctl returned for
 it. If the first notice could not be sent, the deadline sends it again and
 starts the member's whole window over instead of removing them. After three
 repeats, each a full window apart, the offence is dropped, nobody is removed,
-and `first_notice_undelivered` is raised for a human. A flagged link is stricter:
+and `first_notice_undelivered` is raised for a human (the member's other
+messages may need a look too: one offence is tracked at a time). If the room
+cannot be read at a deadline, a future-dated message or a reaction is dropped
+without that alarm, logged at ERROR, and nobody is removed. A flagged link is stricter:
 its notices are never repeated (next section).
 
 - A send that timed out may still have posted, so a member can see the same
-  notice more than once (four at most), and only the last is retracted.
+  notice more than once (up to four times per tracked offence), and only the
+  last is retracted.
 - Offences recorded in shadow mode carry no notice. After a switch to enforce
-  mode, those still standing each get a notice first, however old they are.
+  mode, those still standing each get a notice first, however old they are,
+  except flagged links, which are dropped and logged at ERROR for a human.
 
 ### Links to flagged sites
 

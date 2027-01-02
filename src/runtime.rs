@@ -5710,7 +5710,7 @@ async fn begin_self_delete_enforcement(
 }
 
 /// Record a first notice that has just been posted. `false` when the offence
-/// resolved during the send. Whenever the notice cannot be recorded it is taken
+/// resolved, or was noticed again, during the send. Whenever the notice cannot be recorded it is taken
 /// down, because nothing else could ever retract it.
 async fn store_first_notice(
     config: &Config,
@@ -5726,7 +5726,7 @@ async fn store_first_notice(
     }
     // `Ok(false)`: the record went while the notice was being sent, before it
     // knew the notice's ID (the author deleted the message, or the sweep took
-    // it). `Err`: the record still has no notice ID, so its deadline sends a
+    // it), or this send was so slow that the notice was sent again. `Err`: the record still has no notice ID, so its deadline sends a
     // new notice (or, for a flagged link, drops the offence).
     if let Some(warning_id) = stored.warning_message_id.as_deref() {
         if let Err(error) = delete_own_message(&config.river, &stored.room_owner, warning_id).await
@@ -5740,7 +5740,7 @@ async fn store_first_notice(
     if outcome.is_ok() {
         tracing::info!(
             member_id = %stored.member_id,
-            "offence resolved while its notice was being sent; notice retracted"
+            "offence resolved or noticed again while its notice was being sent; notice retracted"
         );
     }
     outcome
@@ -5791,7 +5791,7 @@ async fn resend_first_notice(
         tracing::info!(
             member_id = %pending.member_id,
             reason = ?pending.reason,
-            "offence by a member who is now immune; dropped without a notice"
+            "undelivered notice to an immune member; not sent again, offence dropped"
         );
         withdraw_offence(config, state, &pending).await;
         return;
@@ -5800,11 +5800,11 @@ async fn resend_first_notice(
         crate::alarm::record(
             crate::alarm::AlarmKind::FirstNoticeUndelivered,
             &format!(
-                "gave up on member {}, message {} ({:?}): the notice could not be posted in {} tries; nobody was removed, and the message needs a human",
+                "gave up on member {}, message {} ({:?}): the notice could not be posted, and was tried again {} times; nobody was removed, and the member's messages need a human",
                 pending.member_id,
                 pending.target_message_id,
                 pending.reason,
-                MAX_NOTICE_RESENDS + 1,
+                MAX_NOTICE_RESENDS,
             ),
         );
         withdraw_offence(config, state, &pending).await;
@@ -5828,7 +5828,7 @@ async fn resend_first_notice(
     });
     match state.advance_timestamp_enforcement(&repeat) {
         Ok(true) => {}
-        // Resolved or replaced meanwhile: nothing to warn about.
+        // Resolved, replaced, or its first notice landed after all.
         Ok(false) => return,
         Err(error) => {
             tracing::error!(
@@ -23847,6 +23847,60 @@ esac
                 assert!(rig.calls_matching("member ban").is_empty());
                 assert!(rig.pending().is_empty());
             }
+        }
+
+        /// The repeated notice gives the whole window from when it was posted,
+        /// not from when the slow send began.
+        #[tokio::test]
+        async fn a_repeated_notice_counts_its_window_from_the_end_of_the_send() {
+            let rig = begin_with_failing_notice(SelfDeleteReason::BadReaction).await;
+            std::fs::remove_file(rig.control.join("send_fail")).unwrap();
+            rig.flag("send_hold");
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let released_at = Utc::now();
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+                released_at
+            };
+            let ((), released_at) = tokio::join!(sweep_pending(&rig), release);
+            let grace = rig.config.policy.bad_reaction_grace_seconds;
+            let record = rig.pending().remove(0);
+            assert!(record.warning_message_id.is_some());
+            assert!(record.enforce_after >= released_at + Duration::seconds(grace as i64));
+        }
+
+        /// A first send slower than its deadline: the sweep has sent the notice
+        /// again, so the late first one comes down and the record keeps the
+        /// repeat's notice and deadline.
+        #[tokio::test]
+        async fn a_late_first_notice_yields_to_its_repeat() {
+            let rig = rig(Vec::new());
+            rig.flag("send_hold");
+            let repeat = async {
+                let asked_at = std::time::Instant::now();
+                while rig.calls_matching("message send").is_empty() {
+                    assert!(asked_at.elapsed() < std::time::Duration::from_secs(20));
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let repeat = PendingTimestampEnforcement {
+                    warning_message_id: Some("repeat".into()),
+                    notice_resends: 1,
+                    enforce_after: Utc::now() + Duration::hours(1),
+                    ..rig.pending().remove(0)
+                };
+                assert!(rig.state.advance_timestamp_enforcement(&repeat).unwrap());
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+                repeat
+            };
+            let (begun, repeat) = tokio::join!(
+                begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER),
+                repeat
+            );
+            begun.unwrap();
+            assert_eq!(deleted_ids(&rig), ["sent-1"]);
+            let record = rig.pending().remove(0);
+            assert_eq!(record.warning_message_id.as_deref(), Some("repeat"));
+            assert_eq!(record.enforce_after, repeat.enforce_after);
         }
 
         /// The reaction goes while the repeated notice is being sent: that

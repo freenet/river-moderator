@@ -146,8 +146,8 @@ pub async fn send_fixed_reply(
         response.status == "success" && response.action == "reply",
         "unexpected River reply response"
     );
-    // `None` on an older riverctl that predates 0.2.8. The reply still landed;
-    // the caller simply cannot clean it up later.
+    // `None` only from a riverctl older than 0.2.8, which startup refuses. The
+    // caller could not clean the reply up, nor prove that it was delivered.
     Ok(response.message_id)
 }
 

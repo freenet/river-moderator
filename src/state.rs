@@ -1549,6 +1549,12 @@ impl ModerationState {
     /// identity does not match -- gone, replaced, or anything else -- so the
     /// caller never treats someone else's record as freshly escalated by this
     /// call.
+    ///
+    /// The same offence can also have moved on since the read: a first send so
+    /// slow that the deadline passed meets the sweep sending the notice again.
+    /// So a write from an earlier try, or one that would lose a recorded
+    /// notice, is refused too (`false`), and its caller takes its own notice
+    /// down.
     pub fn advance_timestamp_enforcement(
         &self,
         pending: &PendingTimestampEnforcement,
@@ -1556,14 +1562,18 @@ impl ModerationState {
         let key = pending_key(pending);
         let write = self.database.begin_write()?;
         let mut table = write.open_table(PENDING_TIMESTAMP)?;
-        let identity_matches = match table.get(key.as_str())? {
+        let still_current = match table.get(key.as_str())? {
             Some(value) => {
                 let current: PendingTimestampEnforcement = serde_json::from_slice(value.value())?;
-                current.member_id == pending.member_id && current.warned_at == pending.warned_at
+                current.member_id == pending.member_id
+                    && current.warned_at == pending.warned_at
+                    && current.notice_resends <= pending.notice_resends
+                    && (current.warning_message_id.is_none()
+                        || pending.warning_message_id.is_some())
             }
             None => false,
         };
-        if !identity_matches {
+        if !still_current {
             drop(table);
             write.commit()?;
             return Ok(false);
@@ -4494,6 +4504,50 @@ mod tests {
             .due_timestamp_enforcements(at(0) + Duration::seconds(600))
             .unwrap()
             .is_empty());
+    }
+
+    /// A first send slower than the deadline overlaps the repeat of its
+    /// notice. Whichever write is out of date is refused, in either order.
+    #[test]
+    fn advancing_refuses_an_earlier_try_and_never_loses_a_notice() {
+        let dir = tempdir().unwrap();
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        let record = |resends, notice: Option<&str>| PendingTimestampEnforcement {
+            reason: SelfDeleteReason::EmbeddedImage,
+            room_owner: "room".into(),
+            member_id: "member".into(),
+            target_message_id: "msg".into(),
+            target_content_hash: "hash".into(),
+            warning_message_id: notice.map(str::to_owned),
+            claimed_skew_seconds: 0,
+            reaction_emoji: None,
+            warned_at: at(0),
+            enforce_after: at(0),
+            escalated: false,
+            ban_after: None,
+            final_notice_sent: false,
+            notice_resends: resends,
+        };
+        let advance = |resends, notice| {
+            state
+                .advance_timestamp_enforcement(&record(resends, notice))
+                .unwrap()
+        };
+        let stored = || {
+            let record = state.due_timestamp_enforcements(at(0)).unwrap().remove(0);
+            (record.notice_resends, record.warning_message_id)
+        };
+        state
+            .schedule_timestamp_enforcement(&record(0, None))
+            .unwrap();
+        // The repeat is reserved; then the first send finishes.
+        assert!(advance(1, None));
+        assert!(!advance(0, Some("first")));
+        assert_eq!(stored(), (1, None));
+        // The notice is recorded; then a repeat decided before that arrives.
+        assert!(advance(1, Some("repeat")));
+        assert!(!advance(2, None));
+        assert_eq!(stored(), (1, Some("repeat".into())));
     }
 
     /// `target_message_id` alone is not a stable identity for this key: a
