@@ -207,7 +207,8 @@ have earned it, silently: it never posts to the room about it.
   not report inviter keys.
 - When `inviter_alert_threshold` members invited by one inviter have been
   banned by the bot within `inviter_alert_window_days` (30), it raises the
-  `inviter_bans_threshold` alarm naming the inviter and the banned invitees. It
+  `inviter_bans_threshold` alarm naming the inviter and the banned invitees, and
+  raises it again when a further invitee is banned while the threshold is met. It
   never bans an inviter, and never alerts about the sponsor identity itself. It
   runs whether or not sponsorship is enabled, but it needs a riverctl whose
   `member list` emits `invited_by` (the riverctl release containing river#1149); before that it sees no

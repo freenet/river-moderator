@@ -52,8 +52,14 @@ const SPONSORED_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("spons
 const SPONSOR_ACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sponsor_actions_v1");
 /// What the bot's model judged of each member's messages, for sponsorship.
 const JUDGMENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("member_judgments_v1");
-/// How many banned invitees an inviter had when the operator was last alarmed.
-const INVITER_ALERTS: TableDefinition<&str, u64> = TableDefinition::new("inviter_alerts_v1");
+/// When an alarm condition or ban cooldown was last recorded, as an epoch second
+/// (0 = cleared). The table name is from its first use: old rows keyed by an
+/// inviter hold a count that nothing reads any more.
+const ALARM_MARKS: TableDefinition<&str, u64> = TableDefinition::new("inviter_alerts_v1");
+/// The bans the operator has been told of in an inviter alarm, per inviter:
+/// a JSON map of each banned invitee's member id to the time of the ban.
+const TOLD_INVITEE_BANS: TableDefinition<&str, &[u8]> =
+    TableDefinition::new("told_invitee_bans_v1");
 /// Standing alarm conditions currently present, `{room}:{scope}:{detail}` to the
 /// epoch second each was first seen. A condition that is re-checked on every
 /// roster pass is alarmed when it first appears, not on every pass, and this
@@ -134,6 +140,9 @@ impl PendingBan {
         self.verifying_key.as_deref().unwrap_or(&self.member_id)
     }
 }
+
+/// Banned invitees by member id, with the time of each ban.
+pub type ToldBans = std::collections::BTreeMap<String, DateTime<Utc>>;
 
 /// A member the bot banned. This is the durable abuse record: automatic
 /// sponsorship refuses any key in it (bans never expire), the re-ban sweep
@@ -1018,7 +1027,8 @@ impl ModerationState {
         write.open_table(SPONSORED_KEYS)?;
         write.open_table(SPONSOR_ACTIONS)?;
         write.open_table(JUDGMENTS)?;
-        write.open_table(INVITER_ALERTS)?;
+        write.open_table(ALARM_MARKS)?;
+        write.open_table(TOLD_INVITEE_BANS)?;
         write.open_table(STANDING_ALARMS)?;
         write.open_table(AUTHOR_KEYS)?;
         write.open_table(INVITE_SIGHTINGS)?;
@@ -3134,24 +3144,47 @@ impl ModerationState {
         Ok(())
     }
 
-    /// The banned-invitee count an inviter alarm last reported (0 if none).
-    pub fn inviter_alerted_count(&self, room_owner: &str, inviter: &str) -> Result<u64> {
+    /// When `condition` was last recorded, as an epoch second (0 if never, or
+    /// cleared).
+    pub fn alarm_mark(&self, room_owner: &str, condition: &str) -> Result<u64> {
         let read = self.database.begin_read()?;
-        let table = read.open_table(INVITER_ALERTS)?;
+        let table = read.open_table(ALARM_MARKS)?;
         Ok(table
-            .get(member_key(room_owner, inviter).as_str())?
+            .get(member_key(room_owner, condition).as_str())?
             .map_or(0, |v| v.value()))
     }
 
-    pub fn set_inviter_alerted_count(
+    pub fn set_alarm_mark(&self, room_owner: &str, condition: &str, at: u64) -> Result<()> {
+        let write = self.database.begin_write()?;
+        let mut table = write.open_table(ALARM_MARKS)?;
+        table.insert(member_key(room_owner, condition).as_str(), at)?;
+        drop(table);
+        write.commit()?;
+        Ok(())
+    }
+
+    /// The bans told in this inviter's alarms (see `TOLD_INVITEE_BANS`).
+    pub fn told_invitee_bans(&self, room_owner: &str, inviter: &str) -> Result<ToldBans> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(TOLD_INVITEE_BANS)?;
+        let value = table.get(member_key(room_owner, inviter).as_str())?;
+        Ok(value
+            .as_ref()
+            .map(|entry| serde_json::from_slice(entry.value()).context("invalid told bans record"))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub fn set_told_invitee_bans(
         &self,
         room_owner: &str,
         inviter: &str,
-        count: u64,
+        told: &ToldBans,
     ) -> Result<()> {
+        let encoded = serde_json::to_vec(told)?;
         let write = self.database.begin_write()?;
-        let mut table = write.open_table(INVITER_ALERTS)?;
-        table.insert(member_key(room_owner, inviter).as_str(), count)?;
+        let mut table = write.open_table(TOLD_INVITEE_BANS)?;
+        table.insert(member_key(room_owner, inviter).as_str(), encoded.as_slice())?;
         drop(table);
         write.commit()?;
         Ok(())
