@@ -7,6 +7,7 @@ pub mod emoji;
 pub mod escalation;
 pub mod event;
 pub mod impersonation;
+pub mod invite_block;
 pub mod local_model;
 pub mod membership;
 pub mod model;

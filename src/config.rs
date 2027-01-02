@@ -20,6 +20,10 @@ pub struct Config {
     /// Automatic, silent sponsorship of newcomers. Off unless configured.
     #[serde(default)]
     pub sponsor: SponsorConfig,
+    /// Removal of members invited from addresses gkapi has blocked since. Off
+    /// unless configured.
+    #[serde(default)]
+    pub gkapi: Option<GkapiConfig>,
     /// Operator-editable prompt policy and bot display name.
     #[serde(default)]
     pub prompt: crate::room_policy::PromptPolicy,
@@ -217,6 +221,45 @@ impl SponsorConfig {
         anyhow::ensure!(
             self.inviter_alert_threshold > 0,
             "sponsor.inviter_alert_threshold must be positive"
+        );
+        Ok(())
+    }
+}
+
+fn default_invite_bans_per_hour() -> usize {
+    10
+}
+
+/// The files of gkapi, the service that hands out this room's invites. Only read.
+/// See `crate::invite_block`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GkapiConfig {
+    pub invite_blocklist_path: PathBuf,
+    pub invite_members_path: PathBuf,
+    /// Without it, `vpn:<name>` entries of the blocklist ban nobody.
+    #[serde(default)]
+    pub vpn_ranges_path: Option<PathBuf>,
+    /// At most this many bans in any hour come from these files, so that a wrong
+    /// blocklist cannot empty the room. The ordinary ban limits apply as well.
+    #[serde(default = "default_invite_bans_per_hour")]
+    pub max_bans_per_hour: usize,
+}
+
+impl GkapiConfig {
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.invite_blocklist_path.is_absolute()
+                && self.invite_members_path.is_absolute()
+                && self
+                    .vpn_ranges_path
+                    .as_ref()
+                    .is_none_or(|path| path.is_absolute()),
+            "gkapi paths must be absolute"
+        );
+        anyhow::ensure!(
+            self.max_bans_per_hour > 0,
+            "gkapi.max_bans_per_hour must be positive; remove [gkapi] to turn these bans off"
         );
         Ok(())
     }
@@ -432,6 +475,9 @@ impl Config {
         );
         self.limits.newcomer.validate()?;
         self.sponsor.validate()?;
+        if let Some(gkapi) = &self.gkapi {
+            gkapi.validate()?;
+        }
         // The bot's own messages are recognised by key. A service id with no
         // pinned key would leave the bot classifying its own replies.
         for id in &self.room.service_member_ids {
@@ -1402,6 +1448,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn gkapi_files_are_off_by_default_and_checked_when_set() {
+        let example =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.toml"))
+                .unwrap();
+        let load = |section: &str| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), format!("{example}\n{section}")).unwrap();
+            Config::load(file.path())
+        };
+        assert_eq!(load("").unwrap().gkapi, None);
+        let paths = "[gkapi]\ninvite_blocklist_path = \"/a\"\ninvite_members_path = \"/b\"\n";
+        let config = load(paths).unwrap();
+        config.validate().unwrap();
+        let gkapi = config.gkapi.unwrap();
+        assert_eq!(
+            (gkapi.max_bans_per_hour, &gkapi.vpn_ranges_path),
+            (10, &None)
+        );
+        for bad in [
+            paths.replace("/a", "a"),
+            paths.replace("/b", "b"),
+            format!("{paths}vpn_ranges_path = \"c\""),
+            format!("{paths}max_bans_per_hour = 0"),
+        ] {
+            let error = load(&bad).unwrap().validate().unwrap_err();
+            assert!(error.to_string().contains("gkapi"), "{bad}: {error}");
+        }
+        assert!(load("[gkapi]\ninvite_members_path = \"/b\"").is_err());
+    }
 
     /// A relative `state_database` must be rejected at validation.
     ///

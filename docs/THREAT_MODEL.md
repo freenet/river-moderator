@@ -841,6 +841,24 @@ River bans remove the target and their transitive invite descendants. Automatic 
 
 One exception: the invite subtree of a member this bot itself sponsored (see "Automatic sponsorship"). A ban of a member whose invite chain passes through a bot-sponsored member omits `--require-no-descendants`, so a sponsored member who invites others cannot make themselves unbannable, but only within `sponsored_cascade_days` (30) of that sponsorship and only when no deputy, protected or service member is below the target. `--require-exact-member-id` and `--require-not-deputy` always apply.
 
+## Invites from blocked addresses
+
+Off unless `[gkapi]` is configured. gkapi, the service that hands out this room's invites, refuses new ones to the addresses on its blocklist. An attacker can collect invites first and use them after the block. Every five seconds the moderator compares the member list with gkapi's files (`src/invite_block.rs` and `src/runtime/invite_sweep.rs`) and bans a member whose invite came from a blocked place, without asking a model, if one of these holds:
+
+- **They joined after the block**, on an invite from before it, however old that invite is. An invite from after the block was first seen shows that the address was not blocked then, as when a VPN gets new ranges.
+- **The block names one address** (an IPv4 address or an IPv6 /64) and they were invited from it in the last 48 hours.
+- **The block names a range or a VPN**, they were invited from it in the last 2 hours, and they have posted nothing but the join notice. A range has many other users, so a member who has spoken is left to the ordinary rules. The moderator remembers who has said anything, and reads the room itself just before the ban, because it may have been down when they posted; if the room cannot be read, they stay.
+
+Protected, service and deputy members, keys with an override, and Regular and Established members are never removed this way. Nor is a member whose short ID belongs to two keys, because gkapi records only the short ID. A block that has expired counts for nothing, and neither does a line that cannot be read or a range wider than an IPv4 /16 or an IPv6 /32.
+
+"Joined" means first listed by the moderator. It keeps those times in its database. Members who were there when the feature was first turned on have no time and cannot fall under the first rule, and nor can anyone who was heard from before the block, since River drops quiet members and lists them again when they post.
+
+The files are trusted to name newcomers for removal, which widens what a compromised gkapi, or a mistake in its blocklist, can do. It is bounded: `max_bans_per_hour` (10) limits these bans on top of the ordinary ban limits, is counted from the durable records of confirmed bans, and raises the `invite_ban_cap_reached` alarm. If a file cannot be read nobody is banned by these rules, and after a minute there is an alarm. gkapi itself still can only invite. Every ban goes through the action path above and into the ban audit, with the model named `invite-blocklist` and the blocklist entry in the reason.
+
+gkapi also reads the room's bans and blocks more addresses when moderators ban accounts from them. It must not count the bans made here, or a blocked range would widen itself: two silent members at one address would get that address blocked for good, and a few more the whole VPN. Before `[gkapi]` is enabled, install a gkapi that leaves out bans of accounts whose address was already blocked.
+
+Accepted: when the limits hold bans back, a member can pass the 2 or 48 hours and stay. An innocent member who shares a blocked range or VPN can be removed if they use an older invite while the block lasts, or have joined within 2 hours and said nothing. A post counts as nothing if it left the room again before the moderator could see it: while it was down, or before `[gkapi]` was first set. The same goes for a member who used an older invite during a VPN's block from an address that is added to the ranges of that VPN only later.
+
 ## Automatic sponsorship
 
 With `[sponsor] enabled` the service turns a provisional (proof-of-work
