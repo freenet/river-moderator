@@ -13,9 +13,10 @@ What merits one is the prompt's business, not this file's.
 
 The maintainers' evaluation set contains real room messages and is kept
 private. `tests/fixtures/synthetic_*.json` are small synthetic cases (invented
-names, `*.example.invalid`) in the same format; some in
-`synthetic_coded_hate_eval.json` repeat abusive text a public room received, and `tests/config.synthetic.toml`
-is a synthetic config for `river-moderator --config <file> evaluate <fixture>`.
+names, `*.example.invalid`) in the same format. Some cases in
+`synthetic_coded_hate_eval.json` repeat abusive text that a public room
+received, with nothing that identifies who posted it.
+`tests/config.synthetic.toml` is a synthetic config for `river-moderator --config <file> evaluate <fixture>`.
 Use a separate provider key with its own spending cap for evaluation runs, never
 the service's own credential.
 
