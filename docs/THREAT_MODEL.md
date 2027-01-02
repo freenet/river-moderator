@@ -857,7 +857,7 @@ The files are trusted to name newcomers for removal, which widens what a comprom
 
 gkapi also reads the room's bans and blocks more addresses when moderators ban accounts from them. It must not count the bans made here, or a blocked range would widen itself: two silent members at one address would get that address blocked for good, and a few more the whole VPN. Before `[gkapi]` is enabled, install a gkapi that leaves out bans of accounts whose address was already blocked.
 
-Accepted: when the limits hold bans back, a member can pass the 2 or 48 hours and stay. An innocent member who shares a blocked range or VPN can be removed if they use an older invite while the block lasts, or have joined within 2 hours and said nothing. The same goes for a member who used an older invite during a VPN's block from an address that is added to the ranges of that VPN only later.
+Accepted: when the limits hold bans back, a member can pass the 2 or 48 hours and stay. An innocent member who shares a blocked range or VPN can be removed if they use an older invite while the block lasts, or have joined within 2 hours and said nothing. A post counts as nothing if it left the room again before the moderator could see it: while it was down, or before `[gkapi]` was first set. The same goes for a member who used an older invite during a VPN's block from an address that is added to the ranges of that VPN only later.
 
 ## Automatic sponsorship
 
