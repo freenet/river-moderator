@@ -96,6 +96,9 @@ impl Entry {
         if matches!(&target, Target::Net(net) if too_wide(net)) {
             return Err("is a range too wide to ban members for");
         }
+        if matches!(&target, Target::Net(IpNet::V6(net)) if net.prefix_len() > 64) {
+            return Err("is less than the /64 that invites are recorded by");
+        }
         Ok(Self { target, until })
     }
 
@@ -132,8 +135,7 @@ fn address_net(ip: IpAddr) -> IpNet {
     }
 }
 
-/// Parse an address or a CIDR range as gkapi does. Host bits are dropped. An IPv6
-/// range inside a /64 matches no invite, here as there.
+/// Parse an address or a CIDR range as gkapi does. Host bits are dropped.
 fn parse_net(text: &str) -> Option<IpNet> {
     if let Ok(ip) = text.parse() {
         return Some(address_net(ip));
@@ -459,8 +461,9 @@ mod tests {
             );
             assert_eq!(present(list, "2001:db8:1:3::", near), None, "{list}");
         }
-        // gkapi still gives invites to the /64 then.
-        assert_eq!(present("2001:db8:1:2::9/128", "2001:db8:1:2::", near), None);
+        // Who came from a part of the /64 was not recorded.
+        let part = lists("2001:db8:1:2::9/128", "2001:db8:1:2::", near);
+        assert!(part.in_force(now()).is_empty());
     }
 
     #[test]
@@ -521,6 +524,9 @@ mod tests {
             let joined = Some(now() - Duration::minutes(58));
             let found = lists.judge("M", joined, &blocked_at, now(), || false);
             assert_eq!(found, None, "{list}");
+            let later = now() + Duration::minutes(62);
+            let found = lists.judge("M", joined, &blocked_at, later, || true);
+            assert_eq!(found, None, "{list}: past the 2 hours, if silent");
         }
         // An old line without a time still says where the invite went.
         let mut lists = lists("203.0.113.7", "203.0.113.7", old);

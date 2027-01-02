@@ -255,7 +255,8 @@ impl InviteSweeper {
                 .map_or(listed, |tenure| listed.min(tenure.first_observed_at))
         });
         let finding = self.lists.judge(member_id, joined_at, blocked_at, now, || {
-            has_been_silent(state, room_owner, member_id).unwrap_or_else(|error| {
+            let spoke = state.has_spoken(room_owner, member_id);
+            spoke.map(|spoke| !spoke).unwrap_or_else(|error| {
                 tracing::error!(
                     error = %format!("{error:#}"),
                     "could not read what a member has posted; not removing them"
@@ -300,18 +301,24 @@ fn listed_keys(roster: &RoomRoster) -> impl Iterator<Item = &String> {
     roster.verifying_keys.values()
 }
 
-/// Whether the bot has recorded nothing by the member but the notice that River
-/// writes when they join. It misses what was posted while it was down, or was too
-/// long to record, so `has_spoken_live` is asked as well before a ban.
-fn has_been_silent(state: &ModerationState, room_owner: &str, member_id: &str) -> Result<bool> {
-    Ok(state
-        .room_history(room_owner)?
-        .iter()
-        .filter(|message| message.author_id == member_id)
-        .all(is_routine_join_notice))
+/// Remember that the author said something: anything but the notice that River writes
+/// when they join. The room and its stored history keep only the newest messages,
+/// and none that was deleted.
+pub(super) fn note_speaker(config: &Config, state: &ModerationState, message: &VerifiedMessage) {
+    if config.gkapi.is_none() || is_routine_join_notice(message) {
+        return;
+    }
+    if let Err(error) = state.note_speaker(&message.room_owner, &message.author_id) {
+        tracing::error!(
+            member_id = %message.author_id,
+            error = %format!("{error:#}"),
+            "could not note that a member has spoken"
+        );
+    }
 }
 
-/// Whether the room itself holds anything by the member but their join notice.
+/// Whether the room itself holds anything by the member but their join notice: the
+/// bot may have been down when they posted.
 async fn has_spoken_live(config: &Config, room_owner: &str, target: &Target) -> Result<bool> {
     let messages = crate::river_action::list_room_messages_live(&config.river, room_owner).await?;
     Ok(messages
@@ -345,29 +352,34 @@ async fn ban(
         )?;
         Ok(None)
     };
-    if config.service.mode != Mode::Enforce {
-        tracing::warn!(member_id, reason, "would ban this member (not enforcing)");
-        return record(AuditOutcome::ShadowOnly, None);
-    }
     if ban_cooldown_active(state, room_owner, &target.key) {
         return Ok(None);
     }
-    // Before the claim, as in `attempt_severe_ban`.
-    let mut ready = crate::river_action::ban_preflight(&config.river, room_owner).await;
-    if ready.is_ok() && target.finding.ground == Ground::SilentFromRange {
-        match has_spoken_live(config, room_owner, target).await {
-            Ok(false) => {}
-            Ok(true) => return Ok(None),
-            Err(error) => ready = Err(error),
-        }
-    }
-    if let Err(error) = ready {
+    let unread = |error: anyhow::Error| {
         tracing::error!(
             member_id,
             error = %format!("{error:#}"),
             "the room could not be read; not banning a member invited from a blocked address yet"
         );
-        return record(AuditOutcome::Failed, Some(format!("{error:#}")));
+        record(AuditOutcome::Failed, Some(format!("{error:#}")))
+    };
+    if target.finding.ground == Ground::SilentFromRange {
+        match has_spoken_live(config, room_owner, target).await {
+            Ok(false) => {}
+            Ok(true) => {
+                state.note_speaker(room_owner, member_id)?;
+                return Ok(None);
+            }
+            Err(error) => return unread(error),
+        }
+    }
+    if config.service.mode != Mode::Enforce {
+        tracing::warn!(member_id, reason, "would ban this member (not enforcing)");
+        return record(AuditOutcome::ShadowOnly, None);
+    }
+    // Before the claim, as in `attempt_severe_ban`.
+    if let Err(error) = crate::river_action::ban_preflight(&config.river, room_owner).await {
+        return unread(error);
     }
     let pending = PendingBan {
         room_owner: room_owner.clone(),

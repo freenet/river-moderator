@@ -72,6 +72,7 @@ impl Room {
             author_verifying_key: Some(key.clone()),
             ..message(content)
         };
+        crate::runtime::invite_sweep::note_speaker(&self.rig.config, &self.rig.state, &message);
         self.rig.state.record_message(message, 200, 4096).unwrap();
         self.members.observe(OWNER, id, Some(&key), at).unwrap();
     }
@@ -195,7 +196,7 @@ async fn a_blocked_range_removes_only_fresh_members_who_said_nothing() {
     room.members
         .observe(OWNER, "NOTICE", Some("KEYNOTICE"), Utc::now())
         .unwrap();
-    // Posted while the bot was down, or too much for it to record.
+    // Posted while the bot was down. The room does not hold what SPOKE said any more.
     room.live(&[
         ("NOTICE", "joined the room"),
         ("UNHEARD", "joined the room"),
@@ -204,6 +205,38 @@ async fn a_blocked_range_removes_only_fresh_members_who_said_nothing() {
     room.block("203.0.113.0/24\n");
     room.sweep().await;
     assert_eq!(room.banned(), ["NOTICE", "SILENT"]);
+    // What the room showed once is remembered when it has scrolled away.
+    room.live(&[]);
+    room.restart();
+    room.sweep().await;
+    assert_eq!(room.banned(), ["NOTICE", "SILENT"]);
+}
+
+/// A flood, or its author, can remove a message from the room and from the stored
+/// history within the 2 hours.
+#[tokio::test]
+async fn a_member_whose_message_is_gone_has_still_spoken() {
+    let mut room = Room::with(&["SCROLLED", "DELETED"]).await;
+    for id in ["SCROLLED", "DELETED"] {
+        room.invite(id, "203.0.113.7", MINUTE);
+        room.post(id, "hello all", MINUTE);
+    }
+    let state = &room.rig.state;
+    for message in state.room_history(OWNER).unwrap() {
+        if message.author_id == "DELETED" {
+            state
+                .record_deletion(OWNER, &message.message_id, Utc::now())
+                .unwrap();
+        }
+    }
+    for n in 0..200 {
+        room.post("OTHER", "flood", Duration::milliseconds(200 - n));
+    }
+    let left = room.rig.state.room_history(OWNER).unwrap();
+    assert!(left.iter().all(|message| message.author_id == "OTHER"));
+    room.block("203.0.113.0/24\n");
+    room.sweep().await;
+    assert!(room.banned().is_empty());
 }
 
 #[tokio::test]
@@ -454,6 +487,26 @@ async fn silent_members_of_a_day_or_more_use_the_strict_ban_limits() {
     }
 }
 
+/// Not only after the pause that follows any other attempt.
+#[tokio::test]
+async fn a_ban_held_back_by_the_spacing_is_made_when_it_ends() {
+    let mut room = Room::with(&["ONE", "TWO"]).await;
+    room.rig.config.policy.ban_global_interval_seconds = 1;
+    for id in ["ONE", "TWO"] {
+        room.invite(id, "203.0.113.7", MINUTE);
+    }
+    room.block("203.0.113.7\n");
+    let started = std::time::Instant::now();
+    while room.banned().len() < 2 {
+        assert!(
+            started.elapsed().as_secs() < 60,
+            "the second ban never came"
+        );
+        room.sweep().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn the_ordinary_ban_limits_apply_as_well() {
     let mut room = Room::with(&["OTHER"]).await;
@@ -518,6 +571,7 @@ async fn a_failed_ban_is_recorded_and_not_repeated_at_once() {
     room.restart();
     room.sweep().await;
     assert_eq!(room.banned(), ["NEAR"], "one attempt");
+    assert_eq!(room.audited().len(), 2, "pending and failed");
     assert_eq!(room.audited().last().unwrap().outcome, AuditOutcome::Failed);
 }
 
@@ -527,6 +581,11 @@ async fn outside_enforce_mode_it_only_says_what_it_would_do() {
     room.rig.config.service.mode = Mode::Shadow;
     room.invite("NEAR", "203.0.113.7", MINUTE);
     room.block("203.0.113.7\n");
+    // And only what it would do: a post that only the room holds counts here too.
+    room.list(&["NEAR", "UNHEARD"]).await;
+    room.invite("UNHEARD", "198.51.100.7", Duration::seconds(-1));
+    room.live(&[("UNHEARD", "hello all")]);
+    room.block("203.0.113.7\n198.51.100.0/24\n");
     room.sweep().await;
     room.sweep().await;
     assert!(room.banned().is_empty());

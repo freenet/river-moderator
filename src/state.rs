@@ -64,7 +64,8 @@ const STANDING_ALARMS: TableDefinition<&str, u64> = TableDefinition::new("standi
 const AUTHOR_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("message_author_keys_v1");
 /// When the bot first listed each member, `{room}:member:{key}`, and first saw each
 /// invite block now in force, `{room}:entry:{entry}`, in Unix milliseconds. Zero
-/// for members who were there when this began, which `{room}:began` marks.
+/// for members who were there when this began, which `{room}:began` marks. Also who
+/// has said something, `{room}:spoke:{member id}`.
 const INVITE_SIGHTINGS: TableDefinition<&str, i64> = TableDefinition::new("invite_sightings_v1");
 const IMPERSONATION_WARNINGS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("impersonation_warnings_v1");
@@ -2748,6 +2749,26 @@ impl ModerationState {
             .map(|at| at.value())
             .filter(|at| *at > 0)
             .and_then(DateTime::from_timestamp_millis))
+    }
+
+    /// Remember for good that this member has said something.
+    pub fn note_speaker(&self, room_owner: &str, member_id: &str) -> Result<()> {
+        if self.has_spoken(room_owner, member_id)? {
+            return Ok(());
+        }
+        let write = self.database.begin_write()?;
+        write
+            .open_table(INVITE_SIGHTINGS)?
+            .insert(format!("{room_owner}:spoke:{member_id}").as_str(), 1)?;
+        write.commit()?;
+        Ok(())
+    }
+
+    pub fn has_spoken(&self, room_owner: &str, member_id: &str) -> Result<bool> {
+        let read = self.database.begin_read()?;
+        let table = read.open_table(INVITE_SIGHTINGS)?;
+        let spoke = table.get(format!("{room_owner}:spoke:{member_id}").as_str())?;
+        Ok(spoke.is_some())
     }
 
     /// Remember when each invite block in force was first seen, and forget those

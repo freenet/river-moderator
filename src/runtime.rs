@@ -385,6 +385,7 @@ pub async fn run_moderator(config: Config) -> Result<()> {
                 // that scrolls out of the history before it is judged, must still
                 // block its author's sponsorship until it is judged.
                 note_for_sponsorship(&config, &state, &message);
+                invite_sweep::note_speaker(&config, &state, &message);
                 let recorded = record_received(
                     &state,
                     &mut replay_check,
@@ -17624,6 +17625,10 @@ esac
                 .expect("noted");
             let store = run.find("record_received(&state,").expect("stored");
             assert!(note < store);
+            let speaker = run
+                .find("invite_sweep::note_speaker(&config,&state,&message);")
+                .expect("noted");
+            assert!(speaker < store);
         }
 
         /// The ambiguous-target alarm is raised again each day, not once for ever.
