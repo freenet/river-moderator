@@ -403,8 +403,8 @@ pub struct PendingTimestampEnforcement {
     pub target_message_id: String,
     pub target_content_hash: String,
     /// The moderator's own warning, so it can be retracted once the offending
-    /// message is gone. `None` when riverctl predates 0.2.8 and did not return
-    /// the ID; the warning then simply stays.
+    /// message is gone. `None` until a notice is known to have reached the
+    /// room; nobody is removed while it is (`runtime::removal_permitted`).
     pub warning_message_id: Option<String>,
     pub claimed_skew_seconds: i64,
     /// The offending reaction payload, for `BadReaction` only. Needed at the
@@ -436,6 +436,10 @@ pub struct PendingTimestampEnforcement {
     /// as "not sent", which only ever withholds a removal.
     #[serde(default)]
     pub final_notice_sent: bool,
+    /// How many times a first notice that did not reach the room has been sent
+    /// again (`runtime::resend_first_notice`). Bounds the tries.
+    #[serde(default)]
+    pub notice_resends: u32,
 }
 
 /// A member warned that their nickname is another member's, and the deadline
@@ -706,6 +710,18 @@ pub struct NicknameObservation {
     /// under that one key: a holding recorded under the label before keys were
     /// tracked may then be adopted for the key, once.
     pub legacy_label: Option<String>,
+}
+
+/// Whether `ours` may replace or clear the `stored` record at its key: the same
+/// offence, from no earlier a try, and not missing a notice recorded since.
+fn is_current_copy(
+    ours: &PendingTimestampEnforcement,
+    stored: &PendingTimestampEnforcement,
+) -> bool {
+    stored.member_id == ours.member_id
+        && stored.warned_at == ours.warned_at
+        && stored.notice_resends <= ours.notice_resends
+        && (stored.warning_message_id.is_none() || ours.warning_message_id.is_some())
 }
 
 fn default_self_delete_reason() -> SelfDeleteReason {
@@ -1545,6 +1561,12 @@ impl ModerationState {
     /// identity does not match -- gone, replaced, or anything else -- so the
     /// caller never treats someone else's record as freshly escalated by this
     /// call.
+    ///
+    /// The same offence can also have moved on since the read: a first send so
+    /// slow that the deadline passed meets the sweep sending the notice again.
+    /// So a write from an earlier try, or one that would lose a recorded
+    /// notice, is refused too (`false`), and its caller takes its own notice
+    /// down.
     pub fn advance_timestamp_enforcement(
         &self,
         pending: &PendingTimestampEnforcement,
@@ -1552,14 +1574,14 @@ impl ModerationState {
         let key = pending_key(pending);
         let write = self.database.begin_write()?;
         let mut table = write.open_table(PENDING_TIMESTAMP)?;
-        let identity_matches = match table.get(key.as_str())? {
+        let still_current = match table.get(key.as_str())? {
             Some(value) => {
                 let current: PendingTimestampEnforcement = serde_json::from_slice(value.value())?;
-                current.member_id == pending.member_id && current.warned_at == pending.warned_at
+                is_current_copy(pending, &current)
             }
             None => false,
         };
-        if !identity_matches {
+        if !still_current {
             drop(table);
             write.commit()?;
             return Ok(false);
@@ -1650,9 +1672,11 @@ impl ModerationState {
     }
 
     /// Clear the pending record at `pending`'s key only if it is still the
-    /// same offence (`member_id` + `warned_at`, as in
+    /// same offence and has not moved on (as in
     /// `advance_timestamp_enforcement`). A record that has since been replaced
-    /// at the same key is left alone. Returns whether anything was cleared.
+    /// at the same key, or has gained a notice the caller does not know of and
+    /// so could not take down, is left alone for the next sweep. Returns whether
+    /// anything was cleared.
     pub fn clear_timestamp_enforcement_if_same(
         &self,
         pending: &PendingTimestampEnforcement,
@@ -1663,7 +1687,7 @@ impl ModerationState {
         let same = match table.get(key.as_str())? {
             Some(value) => {
                 let current: PendingTimestampEnforcement = serde_json::from_slice(value.value())?;
-                current.member_id == pending.member_id && current.warned_at == pending.warned_at
+                is_current_copy(pending, &current)
             }
             None => false,
         };
@@ -4353,6 +4377,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&pending).unwrap();
 
@@ -4399,6 +4424,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&pending).unwrap();
 
@@ -4463,6 +4489,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&pending).unwrap();
 
@@ -4487,6 +4514,50 @@ mod tests {
             .due_timestamp_enforcements(at(0) + Duration::seconds(600))
             .unwrap()
             .is_empty());
+    }
+
+    /// A first send slower than the deadline overlaps the repeat of its
+    /// notice. Whichever write is out of date is refused, in either order.
+    #[test]
+    fn advancing_refuses_an_earlier_try_and_never_loses_a_notice() {
+        let dir = tempdir().unwrap();
+        let state = ModerationState::open(&dir.path().join("state.redb")).unwrap();
+        let record = |resends, notice: Option<&str>| PendingTimestampEnforcement {
+            reason: SelfDeleteReason::EmbeddedImage,
+            room_owner: "room".into(),
+            member_id: "member".into(),
+            target_message_id: "msg".into(),
+            target_content_hash: "hash".into(),
+            warning_message_id: notice.map(str::to_owned),
+            claimed_skew_seconds: 0,
+            reaction_emoji: None,
+            warned_at: at(0),
+            enforce_after: at(0),
+            escalated: false,
+            ban_after: None,
+            final_notice_sent: false,
+            notice_resends: resends,
+        };
+        let advance = |resends, notice| {
+            state
+                .advance_timestamp_enforcement(&record(resends, notice))
+                .unwrap()
+        };
+        let stored = || {
+            let record = state.due_timestamp_enforcements(at(0)).unwrap().remove(0);
+            (record.notice_resends, record.warning_message_id)
+        };
+        state
+            .schedule_timestamp_enforcement(&record(0, None))
+            .unwrap();
+        // The repeat is reserved; then the first send finishes.
+        assert!(advance(1, None));
+        assert!(!advance(0, Some("first")));
+        assert_eq!(stored(), (1, None));
+        // The notice is recorded; then a repeat decided before that arrives.
+        assert!(advance(1, Some("repeat")));
+        assert!(!advance(2, None));
+        assert_eq!(stored(), (1, Some("repeat".into())));
     }
 
     /// `target_message_id` alone is not a stable identity for this key: a
@@ -4514,6 +4585,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&stale).unwrap();
 
@@ -4538,6 +4610,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&fresh).unwrap();
 
@@ -4588,6 +4661,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(240)),
             final_notice_sent: false,
+            notice_resends: 0,
         };
         state.schedule_timestamp_enforcement(&stale).unwrap();
         assert!(state
@@ -4892,6 +4966,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
         assert!(state
             .schedule_timestamp_enforcement(&pending("first"))
@@ -4935,6 +5010,7 @@ mod tests {
             escalated: false,
             ban_after: Some(at(0) + Duration::seconds(3600)),
             final_notice_sent: false,
+            notice_resends: 0,
         }
     }
 
@@ -5284,6 +5360,7 @@ mod tests {
             escalated: false,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
 
         assert!(state.schedule_timestamp_enforcement(&pending).unwrap());

@@ -124,6 +124,9 @@ pub enum AlarmKind {
     /// A flagged-link deadline could not read the signing key of its message for
     /// over an hour past the deadline and was given up: the notice was withdrawn.
     DeadlineKeyUnreadable,
+    /// The notice asking a member to take something down could not be posted in
+    /// several tries. The offence was dropped and nobody was removed.
+    FirstNoticeUndelivered,
     /// riverctl refused a ban on a safety precondition (the member has
     /// invitees of their own, or is a deputy). Nothing changed in the room; the
     /// claim was released and the member is not retried for a cooldown. Only a

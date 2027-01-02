@@ -5427,13 +5427,14 @@ fn follows_up(reason: SelfDeleteReason) -> bool {
     reason != SelfDeleteReason::BadReaction
 }
 
-/// Whether a deadline may end in removal. A flagged link is presumed innocent,
-/// so it needs proof that both notices reached the room: a notice whose send
-/// failed leaves no ID (riverctl returns one for every successful send since
-/// 0.2.8), and `final_notice_sent` is set only once the final one is sent.
+/// Whether a deadline may end in removal. Nobody is removed without proof that
+/// a notice reached the room: a notice whose send failed leaves no ID (riverctl
+/// returns one for every successful send since 0.2.8). A flagged link is
+/// presumed innocent, so it needs both notices, and `final_notice_sent` is set
+/// only once the final one is sent.
 fn removal_permitted(pending: &PendingTimestampEnforcement) -> bool {
-    pending.reason != SelfDeleteReason::FlaggedSiteLink
-        || (pending.warning_message_id.is_some() && pending.final_notice_sent)
+    pending.warning_message_id.is_some()
+        && (pending.reason != SelfDeleteReason::FlaggedSiteLink || pending.final_notice_sent)
 }
 
 /// Every notice to take down when a member is removed: the one for the offence
@@ -5473,6 +5474,7 @@ fn build_pending(
         escalated: false,
         ban_after: ban_grace_seconds.map(|secs| warned_at + Duration::seconds(secs as i64)),
         final_notice_sent: false,
+        notice_resends: 0,
     };
     Some((pending, warning_text))
 }
@@ -5729,58 +5731,16 @@ async fn begin_self_delete_enforcement(
         warning_text,
     )
     .await?;
-    // Re-store with the warning's own ID so it can be retracted later. An older
-    // riverctl returns None, in which case the warning simply stays put.
-    let stored = PendingTimestampEnforcement {
-        warning_message_id,
-        ..pending
-    };
-    // One transaction, checked against the offence this call reserved, so a
-    // concurrent reservation cannot slip in between a clear and a re-store and
-    // send a second notice that would then be orphaned.
-    let stored_ok = match state.advance_timestamp_enforcement(&stored) {
-        Ok(stored_ok) => stored_ok,
-        Err(error) => {
-            // The notice is in the room but its ID could not be recorded, so
-            // nothing could ever take it down. For a flagged link, whose
-            // deadline is then withdrawn rather than enforced, take it down
-            // now. Not for other reasons: their deadline still removes the
-            // member, who must at least have the notice in front of them.
-            if let Some(warning_id) = stored
-                .warning_message_id
-                .as_deref()
-                .filter(|_| stored.reason == SelfDeleteReason::FlaggedSiteLink)
-            {
-                if let Err(retract_error) =
-                    delete_own_message(&config.river, &stored.room_owner, warning_id).await
-                {
-                    tracing::error!(
-                        error = %format!("{retract_error:#}"),
-                        "could not retract a notice whose ID could not be stored"
-                    );
-                }
-            }
-            return Err(error);
-        }
-    };
-    if !stored_ok {
-        // The author deleted the message while the notice was being sent: the
-        // delete handler took the record before it knew the notice's ID. Take
-        // the notice down here, or it stays forever replying to nothing.
-        if let Some(warning_id) = stored.warning_message_id.as_deref() {
-            if let Err(error) =
-                delete_own_message(&config.river, &stored.room_owner, warning_id).await
-            {
-                tracing::error!(
-                    error = %format!("{error:#}"),
-                    "could not retract a notice whose offence resolved during the send"
-                );
-            }
-        }
-        tracing::info!(
-            member_id = %stored.member_id,
-            "offence resolved while its notice was being sent; notice retracted"
-        );
+    // Re-store with the warning's own ID, which proves it was delivered and
+    // lets it be retracted later.
+    let stored = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            warning_message_id,
+            ..pending
+        },
+        &config.policy,
+    );
+    if !store_first_notice(config, state, &stored).await? {
         return Ok(());
     }
     tracing::warn!(
@@ -5792,6 +5752,189 @@ async fn begin_self_delete_enforcement(
         "warned a message that must be self-deleted; deadline started"
     );
     Ok(())
+}
+
+/// The record with its deadlines counted from now: each notice gives the member
+/// the whole window it states, however long the send took.
+fn with_fresh_deadlines(
+    record: PendingTimestampEnforcement,
+    policy: &crate::config::PolicyConfig,
+) -> PendingTimestampEnforcement {
+    let (grace, ban_grace) = match self_delete_stage(record.reason, policy) {
+        Some((grace, ban_grace, _)) => (grace, ban_grace),
+        // A reaction has one deadline of its own.
+        None => (policy.bad_reaction_grace_seconds, None),
+    };
+    let now = Utc::now();
+    PendingTimestampEnforcement {
+        enforce_after: now + Duration::seconds(grace as i64),
+        escalated: false,
+        ban_after: ban_grace.map(|secs| now + Duration::seconds(secs as i64)),
+        final_notice_sent: false,
+        ..record
+    }
+}
+
+/// Record a first notice that has just been posted. `false` when the offence
+/// resolved, or was noticed again, during the send. Whenever the notice cannot
+/// be recorded it is taken down, because nothing else could ever retract it.
+async fn store_first_notice(
+    config: &Config,
+    state: &ModerationState,
+    stored: &PendingTimestampEnforcement,
+) -> Result<bool> {
+    // One transaction, checked against the offence the caller reserved, so a
+    // concurrent reservation cannot slip in between a clear and a re-store and
+    // send a second notice that would then be orphaned.
+    let outcome = state.advance_timestamp_enforcement(stored);
+    if matches!(outcome, Ok(true)) {
+        return outcome;
+    }
+    // `Ok(false)`: the record went while the notice was being sent, before it
+    // knew the notice's ID (the author deleted the message, or the sweep took
+    // it), or this send was so slow that the notice was sent again. `Err`: the record still has no notice ID, so its deadline sends a
+    // new notice (or, for a flagged link, drops the offence).
+    if let Some(warning_id) = stored.warning_message_id.as_deref() {
+        if let Err(error) = delete_own_message(&config.river, &stored.room_owner, warning_id).await
+        {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "could not retract a notice that could not be recorded"
+            );
+        }
+    }
+    if outcome.is_ok() {
+        tracing::info!(
+            member_id = %stored.member_id,
+            "offence resolved or noticed again while its notice was being sent; notice retracted"
+        );
+    }
+    outcome
+}
+
+/// Post the first notice for a non-emoji reaction; returns its message ID.
+async fn send_reaction_notice(
+    config: &Config,
+    room_owner: &str,
+    member_id: &str,
+) -> Result<Option<String>> {
+    // `@[name](rv:id)` binds the mention to the member ID. A bare `@nickname`
+    // resolves by NAME, and nicknames are not unique in River, so an ambiguous
+    // one degrades to plain text and the person is never notified.
+    let notice = format!(
+        "@[{member_id}](rv:{member_id}){}",
+        crate::warnings::BAD_REACTION_NOTICE
+    );
+    send_room_message(&config.river, room_owner, &notice).await
+}
+
+/// How many times a first notice that never reached the room is sent again
+/// before the offence is given up.
+const MAX_NOTICE_RESENDS: u32 = 3;
+
+/// A deadline passed on an offence whose first notice is not known to have
+/// reached the room (the send failed, or the record was made outside enforce
+/// mode): send the notice now and start the deadlines over, rather than remove
+/// a member who was never warned. A send that timed out may still have posted,
+/// so a second notice is possible; that is better than a silent removal.
+///
+/// Not for a flagged link, which `handle_due` drops instead.
+async fn resend_first_notice(
+    config: &Config,
+    state: &ModerationState,
+    pending: PendingTimestampEnforcement,
+) {
+    if config.room.protected_block(&pending.member_id, None) {
+        tracing::info!(
+            member_id = %pending.member_id,
+            reason = ?pending.reason,
+            "undelivered notice to an immune member; not sent again, offence dropped"
+        );
+        withdraw_offence(config, state, &pending).await;
+        return;
+    }
+    if pending.notice_resends >= MAX_NOTICE_RESENDS {
+        crate::alarm::record(
+            crate::alarm::AlarmKind::FirstNoticeUndelivered,
+            &format!(
+                "gave up on member {}, message {} ({:?}): the notice could not be posted, and was tried again {} times; nobody was removed, and the member's messages need a human",
+                pending.member_id,
+                pending.target_message_id,
+                pending.reason,
+                MAX_NOTICE_RESENDS,
+            ),
+        );
+        withdraw_offence(config, state, &pending).await;
+        return;
+    }
+    // Count the try and move the deadline BEFORE sending, so neither a failed
+    // send nor a crash can repeat the notice on every sweep.
+    let repeat = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            notice_resends: pending.notice_resends + 1,
+            ..pending
+        },
+        &config.policy,
+    );
+    match state.advance_timestamp_enforcement(&repeat) {
+        Ok(true) => {}
+        // Resolved, replaced, or its first notice landed after all.
+        Ok(false) => return,
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                member_id = %repeat.member_id,
+                "could not reserve a repeated first notice; will retry next sweep"
+            );
+            return;
+        }
+    }
+    let sent = match self_delete_stage(repeat.reason, &config.policy) {
+        Some((_, _, warning_text)) => {
+            send_fixed_reply(
+                &config.river,
+                &repeat.room_owner,
+                &repeat.target_message_id,
+                warning_text,
+            )
+            .await
+        }
+        None => send_reaction_notice(config, &repeat.room_owner, &repeat.member_id).await,
+    };
+    let warning_message_id = match sent {
+        Ok(id) => id,
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                member_id = %repeat.member_id,
+                reason = ?repeat.reason,
+                resends = repeat.notice_resends,
+                "could not send the first notice again; the member is not removed without one"
+            );
+            return;
+        }
+    };
+    let stored = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            warning_message_id,
+            ..repeat
+        },
+        &config.policy,
+    );
+    match store_first_notice(config, state, &stored).await {
+        Ok(true) => tracing::warn!(
+            member_id = %stored.member_id,
+            reason = ?stored.reason,
+            enforce_after = %stored.enforce_after,
+            "first notice had not been delivered; sent now and the deadline restarted"
+        ),
+        Ok(false) => {}
+        Err(error) => tracing::error!(
+            error = %format!("{error:#}"),
+            member_id = %stored.member_id,
+            "could not record a repeated first notice"
+        ),
+    }
 }
 
 /// Warn the members who set a non-emoji reaction, and queue the deadline.
@@ -5824,6 +5967,7 @@ async fn begin_reaction_enforcement(
         escalated: false,
         ban_after: None,
         final_notice_sent: false,
+        notice_resends: 0,
     };
     // Reserve before posting, so a redelivered event cannot warn twice. The
     // stream re-sends the FULL reactions map on every change to a message, so
@@ -5838,23 +5982,15 @@ async fn begin_reaction_enforcement(
         );
         return Ok(());
     }
-    // `@[name](rv:id)` binds the mention to the member ID. A bare `@nickname`
-    // resolves by NAME, and nicknames are not unique in River, so an ambiguous
-    // one degrades to plain text and the person is never notified.
-    let notice = format!(
-        "@[{member_id}](rv:{member_id}){}",
-        crate::warnings::BAD_REACTION_NOTICE
+    let warning_message_id = send_reaction_notice(config, room_owner, member_id).await?;
+    let stored = with_fresh_deadlines(
+        PendingTimestampEnforcement {
+            warning_message_id,
+            ..pending
+        },
+        &config.policy,
     );
-    let warning_message_id = send_room_message(&config.river, room_owner, &notice).await?;
-    let stored = PendingTimestampEnforcement {
-        warning_message_id,
-        ..pending
-    };
-    if !state.advance_timestamp_enforcement(&stored)? {
-        // The record went while the notice was being sent, before it knew the
-        // notice's ID: the sweep resolved it, or took it with the member's
-        // others after a ban. Take the notice down here, or nothing would.
-        withdraw_offence(config, state, &stored).await;
+    if !store_first_notice(config, state, &stored).await? {
         return Ok(());
     }
     tracing::warn!(
@@ -6151,6 +6287,13 @@ async fn handle_due(
         }
     }
 
+    // The first notice never reached the room, so neither the final one nor a
+    // removal may follow: send it now and start over.
+    if pending.warning_message_id.is_none() {
+        resend_first_notice(config, state, pending).await;
+        return;
+    }
+
     // Not yet escalated, and this reason has an escalation stage: send
     // the sterner second warning and re-arm for the ban deadline,
     // rather than banning on the first missed notice. A reason with no
@@ -6380,17 +6523,17 @@ async fn handle_due(
         }
         return;
     }
-    // A flagged link is presumed innocent, so removal needs proof that
-    // at least one notice reached the room. A notice whose send failed
-    // leaves no ID behind (riverctl returns one for every successful
-    // send since 0.2.8).
+    // A record with no delivered notice never gets this far (see above); the
+    // check is the last word on it all the same. A flagged link also needs
+    // its final notice.
     if !removal_permitted(&pending) {
         // Reached when the final notice was reserved but a crash or restart
         // came before it was sent: the member has seen only the first notice.
         tracing::error!(
             member_id = %pending.member_id,
-            "flagged-link deadline passed but both notices are not known to have \
-             been delivered; withdrawn without removal, the link needs a human"
+            reason = ?pending.reason,
+            "deadline passed but the notices it needs are not known to have been \
+             delivered; withdrawn without removal, the message needs a human"
         );
         withdraw_offence(config, state, &pending).await;
         return;
@@ -11318,38 +11461,24 @@ mod tests {
             ),
             "a flagged link whose first notice never landed must not get the final one"
         );
-        // A first notice sent while its message was being deleted (the delete
-        // handler took the record before the notice had an ID) is taken down.
-        // And one whose ID could not be stored is taken down before the error
-        // is returned.
-        let store = squashed
-            .find("letstored_ok=matchstate.advance_timestamp_enforcement(&stored){")
-            .expect("the first notice's ID is stored with a checked advance");
-        let store_end = squashed[store..]
-            .find("if!stored_ok{")
-            .map(|offset| offset + store)
-            .expect("the stored result is checked");
-        let store_error = &squashed[store..store_end];
-        assert!(
-            store_error.contains("Err(error)=>{")
-                && store_error
-                    .contains("delete_own_message(&config.river,&stored.room_owner,warning_id)")
-                && store_error.contains("returnErr(error);"),
-            "a notice whose ID could not be stored must be retracted before the error returns"
+        // A first notice whose record went during the send, or whose ID could
+        // not be stored, is taken down: every path stores it through
+        // `store_first_notice`, which retracts on anything but `Ok(true)`.
+        assert_eq!(
+            squashed
+                .matches("store_first_notice(config,state,&stored).await")
+                .count(),
+            3,
+            "both begin functions and the resend must store through the helper"
         );
-        let vanished = squashed
-            .find("if!stored_ok{")
-            .expect("the first notice's ID is stored with a checked advance");
-        let next_return = squashed[vanished..]
-            .find("returnOk(());")
-            .map(|offset| offset + vanished)
-            .expect("the vanished-record branch returns");
         assert!(
-            squashed[vanished..next_return].contains(
-                "ifletSome(warning_id)=stored.warning_message_id.as_deref(){\
+            squashed_code_only().contains(
+                "letoutcome=state.advance_timestamp_enforcement(stored);\
+                 ifmatches!(outcome,Ok(true)){returnoutcome;}\
+                 ifletSome(warning_id)=stored.warning_message_id.as_deref(){\
                  ifletErr(error)=delete_own_message(&config.river,&stored.room_owner,warning_id)"
             ),
-            "a notice whose record vanished during the send must be retracted"
+            "a notice that could not be recorded must be retracted"
         );
         assert!(
             squashed.contains("letSome((pending,warning_text))=build_pending("),
@@ -11536,6 +11665,7 @@ mod tests {
             escalated: true,
             ban_after: None,
             final_notice_sent: final_sent,
+            notice_resends: 0,
         };
         let flagged = SelfDeleteReason::FlaggedSiteLink;
         assert!(removal_permitted(&record(flagged, Some("n"), true)));
@@ -11551,10 +11681,15 @@ mod tests {
             SelfDeleteReason::FutureTimestamp,
             SelfDeleteReason::EmbeddedImage,
             SelfDeleteReason::LeakedInvitation,
+            SelfDeleteReason::BadReaction,
         ] {
             assert!(
-                removal_permitted(&record(reason, None, false)),
-                "{reason:?} is unchanged"
+                !removal_permitted(&record(reason, None, true)),
+                "{reason:?}: nobody is removed without a delivered notice"
+            );
+            assert!(
+                removal_permitted(&record(reason, Some("n"), false)),
+                "{reason:?} needs only the one notice"
             );
         }
     }
@@ -11622,6 +11757,7 @@ mod tests {
             escalated: true,
             ban_after: None,
             final_notice_sent: false,
+            notice_resends: 0,
         };
         let own = record(Some("own"), SelfDeleteReason::FlaggedSiteLink);
         let standing = [
@@ -12351,8 +12487,12 @@ mod tests {
             "the escalation branch must return, never fall through to an immediate ban"
         );
         let guard = "ifconfig.room.protected_block(&pending.member_id,None){";
-        let guard_at = squashed
+        let sweep_start = squashed
+            .find("asyncfnhandle_due(")
+            .expect("handle_due's signature must exist");
+        let guard_at = squashed[sweep_start..]
             .find(guard)
+            .map(|offset| offset + sweep_start)
             .expect("the deadline must re-read immunity before removing anyone");
         let ban_at = squashed
             .find("matchban_unclaimed(config,state,&config.room.owner_verifying_key,")
@@ -23006,6 +23146,7 @@ esac
                 // An escalated record here stands for one whose final notice
                 // was delivered; the crash case is built explicitly.
                 final_notice_sent: escalated,
+                notice_resends: 0,
             }
         }
 
@@ -23473,6 +23614,7 @@ esac
                     now + Duration::minutes(2)
                 }),
                 final_notice_sent: escalated,
+                notice_resends: 0,
             }
         }
 
@@ -23592,6 +23734,307 @@ esac
             let pending = rig.pending();
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].warning_message_id, None);
+        }
+
+        /// Sweep the single pending record, as the loop does once it is due.
+        async fn sweep_pending(rig: &Rig) {
+            let mut pending = rig.pending();
+            assert_eq!(pending.len(), 1, "{pending:?}");
+            handle_due(&rig.config, &rig.state, &rig.roster, pending.remove(0)).await;
+        }
+
+        /// A room listing where `member` has the reaction `text` on message `m`.
+        fn list_with_reaction(rig: &Rig, member: &str) {
+            let json = serde_json::json!([{
+                "message_id": "m", "author": MEMBER, "content": "x",
+                "reactors": {"text": [member]}
+            }]);
+            std::fs::write(rig.control.join("list.json"), json.to_string()).unwrap();
+        }
+
+        /// Start an offence for `reason` whose first notice cannot be sent.
+        async fn begin_with_failing_notice(reason: SelfDeleteReason) -> Rig {
+            let rig = rig(Vec::new());
+            rig.flag("reply_fail");
+            rig.flag("send_fail");
+            let started = if reason == SelfDeleteReason::BadReaction {
+                list_with_reaction(&rig, MEMBER);
+                begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER)
+                    .await
+            } else {
+                let message = verified("m", "offending");
+                rig.set_list(&[("m", MEMBER, "offending")]);
+                rig.state
+                    .record_message(message.clone(), 100, 4096)
+                    .unwrap();
+                begin_self_delete_enforcement(&rig.config, &rig.state, &message, 0, reason).await
+            };
+            assert!(started.is_err());
+            rig
+        }
+
+        fn notices_sent(rig: &Rig) -> usize {
+            rig.calls_matching("message reply").len() + rig.calls_matching("message send").len()
+        }
+
+        const UNFLAGGED_REASONS: [SelfDeleteReason; 4] = [
+            SelfDeleteReason::FutureTimestamp,
+            SelfDeleteReason::EmbeddedImage,
+            SelfDeleteReason::LeakedInvitation,
+            SelfDeleteReason::BadReaction,
+        ];
+
+        /// A member whose first notice failed is not removed at the deadline:
+        /// the notice goes out then, with a whole new window, and only a
+        /// deadline after a delivered notice removes them.
+        #[tokio::test]
+        async fn an_undelivered_first_notice_is_sent_again_before_any_removal() {
+            for reason in UNFLAGGED_REASONS {
+                let rig = begin_with_failing_notice(reason).await;
+                std::fs::remove_file(rig.control.join("reply_fail")).unwrap();
+                std::fs::remove_file(rig.control.join("send_fail")).unwrap();
+                let policy = &rig.config.policy;
+                let (grace, ban_grace) = match reason {
+                    SelfDeleteReason::BadReaction => (policy.bad_reaction_grace_seconds, None),
+                    _ => {
+                        let (grace, ban_grace, _) = self_delete_stage(reason, policy).unwrap();
+                        (grace, ban_grace)
+                    }
+                };
+
+                let swept_at = Utc::now();
+                sweep_pending(&rig).await;
+                assert!(rig.calls_matching("member ban").is_empty(), "{reason:?}");
+                assert_eq!(notices_sent(&rig), 2, "{reason:?}: {:?}", rig.calls());
+                let first = if reason == SelfDeleteReason::BadReaction {
+                    crate::warnings::BAD_REACTION_NOTICE
+                } else {
+                    self_delete_stage(reason, policy).unwrap().2
+                };
+                // The log is one line per line of a notice.
+                let first = first.lines().next().unwrap();
+                assert_eq!(rig.calls_matching(first).len(), 2, "{:?}", rig.calls());
+                let record = rig.pending().remove(0);
+                assert!(record.warning_message_id.is_some(), "{reason:?}");
+                assert!(record.enforce_after >= swept_at + Duration::seconds(grace as i64));
+                assert!(!record.escalated);
+                assert_eq!(record.ban_after.is_some(), ban_grace.is_some());
+                if let (Some(ban_after), Some(secs)) = (record.ban_after, ban_grace) {
+                    assert!(ban_after >= swept_at + Duration::seconds(secs as i64));
+                }
+
+                // Still standing at the new deadline (and, for a future-dated
+                // message, at the one after its final notice).
+                sweep_pending(&rig).await;
+                if reason == SelfDeleteReason::FutureTimestamp {
+                    assert!(rig.calls_matching("member ban").is_empty());
+                    sweep_pending(&rig).await;
+                }
+                assert_eq!(rig.calls_matching("member ban").len(), 1, "{reason:?}");
+                assert!(rig.pending().is_empty());
+            }
+        }
+
+        /// A notice that can never be sent is tried a bounded number of times;
+        /// then the offence is dropped with an alarm and nobody is removed.
+        #[tokio::test]
+        async fn a_notice_that_never_lands_is_given_up_without_removal() {
+            use crate::alarm::AlarmKind::FirstNoticeUndelivered;
+            for reason in UNFLAGGED_REASONS {
+                let rig = begin_with_failing_notice(reason).await;
+                for resend in 1..=MAX_NOTICE_RESENDS {
+                    sweep_pending(&rig).await;
+                    assert_eq!(notices_sent(&rig) as u32, 1 + resend);
+                    let record = rig.pending().remove(0);
+                    assert!(
+                        record.enforce_after > Utc::now() + Duration::seconds(30),
+                        "a failed try must not repeat on the next sweep: {record:?}"
+                    );
+                }
+                assert_eq!(crate::alarm::count(FirstNoticeUndelivered), 0);
+                sweep_pending(&rig).await;
+                assert_eq!(notices_sent(&rig) as u32, 1 + MAX_NOTICE_RESENDS);
+                assert_eq!(crate::alarm::count(FirstNoticeUndelivered), 1);
+                assert!(rig.pending().is_empty());
+                assert!(rig.calls_matching("member ban").is_empty(), "{reason:?}");
+            }
+        }
+
+        /// A record already in the final stage with no notice at all (left by
+        /// an older binary) starts over with the first notice.
+        #[tokio::test]
+        async fn an_escalated_record_without_a_notice_starts_over() {
+            let rig = rig(Vec::new());
+            rig.set_list(&[("m", MEMBER, "hi")]);
+            rig.sweep(PendingTimestampEnforcement {
+                warning_message_id: None,
+                final_notice_sent: false,
+                ..due_future_dated("m", true)
+            })
+            .await;
+            assert!(rig.calls_matching("member ban").is_empty());
+            let record = rig.pending().remove(0);
+            assert!(!record.escalated && record.warning_message_id.is_some());
+            assert!(record.ban_after.unwrap() > record.enforce_after);
+        }
+
+        /// Records made in shadow mode carry no notice. After a switch to
+        /// enforce they are all due at once: each gets its notice, not a ban.
+        #[tokio::test]
+        async fn a_shadow_mode_record_is_warned_not_removed_after_the_switch() {
+            let mut rig = rig(Vec::new());
+            rig.config.service.mode = Mode::Shadow;
+            list_with_reaction(&rig, "REACTOR1");
+            begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", "REACTOR1")
+                .await
+                .unwrap();
+            assert!(rig.calls().is_empty());
+            rig.config.service.mode = Mode::Enforce;
+            sweep_pending(&rig).await;
+            assert!(rig.calls_matching("member ban").is_empty());
+            assert_eq!(rig.calls_matching("message send").len(), 1);
+            assert!(rig.pending()[0].warning_message_id.is_some());
+        }
+
+        /// A member protected since the offence gets no late notice, and one
+        /// who complied gets neither notice nor removal.
+        #[tokio::test]
+        async fn no_late_notice_for_a_protected_or_compliant_member() {
+            let mut protected = begin_with_failing_notice(SelfDeleteReason::EmbeddedImage).await;
+            protected.config.room.protected_member_ids = vec![MEMBER.into()];
+            let complied = begin_with_failing_notice(SelfDeleteReason::FutureTimestamp).await;
+            complied.set_list(&[]);
+            for rig in [protected, complied] {
+                sweep_pending(&rig).await;
+                assert_eq!(notices_sent(&rig), 1, "{:?}", rig.calls());
+                assert!(rig.calls_matching("member ban").is_empty());
+                assert!(rig.pending().is_empty());
+            }
+        }
+
+        /// The repeated notice gives the whole window from when it was posted,
+        /// not from when the slow send began.
+        #[tokio::test]
+        async fn a_repeated_notice_counts_its_window_from_the_end_of_the_send() {
+            let rig = begin_with_failing_notice(SelfDeleteReason::BadReaction).await;
+            std::fs::remove_file(rig.control.join("send_fail")).unwrap();
+            rig.flag("send_hold");
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let released_at = Utc::now();
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+                released_at
+            };
+            let ((), released_at) = tokio::join!(sweep_pending(&rig), release);
+            let grace = rig.config.policy.bad_reaction_grace_seconds;
+            let record = rig.pending().remove(0);
+            assert!(record.warning_message_id.is_some());
+            assert!(record.enforce_after >= released_at + Duration::seconds(grace as i64));
+        }
+
+        /// So does the first one: a send slower than the grace must not leave a
+        /// deadline that has already passed.
+        #[tokio::test]
+        async fn a_slow_first_notice_still_gives_the_whole_window() {
+            let mut rig = rig(Vec::new());
+            rig.config.policy.bad_reaction_grace_seconds = 2;
+            rig.flag("send_hold");
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let released_at = Utc::now();
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+                released_at
+            };
+            let (begun, released_at) = tokio::join!(
+                begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER),
+                release
+            );
+            begun.unwrap();
+            assert!(rig.pending()[0].enforce_after >= released_at + Duration::seconds(2));
+        }
+
+        /// The sweep read the record before its first notice was stored, and
+        /// finds the member has complied. It must not clear the record blind:
+        /// the next sweep takes the notice down.
+        #[tokio::test]
+        async fn a_sweep_with_a_stale_record_does_not_orphan_the_first_notice() {
+            let rig = rig(Vec::new());
+            rig.set_list(&[("m", MEMBER, "x")]);
+            begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER)
+                .await
+                .unwrap();
+            let stale = PendingTimestampEnforcement {
+                warning_message_id: None,
+                ..rig.pending().remove(0)
+            };
+            handle_due(&rig.config, &rig.state, &rig.roster, stale).await;
+            assert!(rig.pending()[0].warning_message_id.is_some());
+            sweep_pending(&rig).await;
+            assert_eq!(deleted_ids(&rig), ["sent-1"]);
+            assert!(rig.pending().is_empty());
+        }
+
+        /// A first send slower than its deadline: the sweep has sent the notice
+        /// again, so the late first one comes down and the record keeps the
+        /// repeat's notice and deadline.
+        #[tokio::test]
+        async fn a_late_first_notice_yields_to_its_repeat() {
+            let rig = rig(Vec::new());
+            rig.flag("send_hold");
+            let repeat = async {
+                let asked_at = std::time::Instant::now();
+                while rig.calls_matching("message send").is_empty() {
+                    assert!(asked_at.elapsed() < std::time::Duration::from_secs(20));
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                let repeat = PendingTimestampEnforcement {
+                    warning_message_id: Some("repeat".into()),
+                    notice_resends: 1,
+                    enforce_after: Utc::now() + Duration::hours(1),
+                    ..rig.pending().remove(0)
+                };
+                assert!(rig.state.advance_timestamp_enforcement(&repeat).unwrap());
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+                repeat
+            };
+            let (begun, repeat) = tokio::join!(
+                begin_reaction_enforcement(&rig.config, &rig.state, OWNER, "m", "text", MEMBER),
+                repeat
+            );
+            begun.unwrap();
+            assert_eq!(deleted_ids(&rig), ["sent-1"]);
+            let record = rig.pending().remove(0);
+            assert_eq!(record.warning_message_id.as_deref(), Some("repeat"));
+            assert_eq!(record.enforce_after, repeat.enforce_after);
+        }
+
+        /// The reaction goes while the repeated notice is being sent: that
+        /// notice comes down and no record is left behind.
+        #[tokio::test]
+        async fn an_offence_resolved_during_a_repeated_notice_retracts_it() {
+            let rig = begin_with_failing_notice(SelfDeleteReason::BadReaction).await;
+            std::fs::remove_file(rig.control.join("send_fail")).unwrap();
+            rig.flag("send_hold");
+            let taken_during_send = async {
+                let asked_at = std::time::Instant::now();
+                while rig.calls_matching("message send").len() < 2 {
+                    assert!(
+                        asked_at.elapsed() < std::time::Duration::from_secs(20),
+                        "the notice was not sent again: {:?}",
+                        rig.calls()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                rig.state
+                    .take_timestamp_enforcements_for_member(OWNER, MEMBER)
+                    .unwrap();
+                std::fs::remove_file(rig.control.join("send_hold")).unwrap();
+            };
+            tokio::join!(sweep_pending(&rig), taken_during_send);
+            let deleted = deleted_ids(&rig);
+            assert_eq!(deleted.len(), 1, "{:?}", rig.calls());
+            assert!(deleted[0].starts_with("sent-"));
+            assert!(rig.pending().is_empty());
         }
 
         /// Reactions are tracked per reactor: one on a message neither hides
